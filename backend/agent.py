@@ -1,0 +1,486 @@
+"""Native Tool-Calling Agent loop & deterministic guardrails (Task 3)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Literal, Protocol
+
+from openai import APITimeoutError, AsyncOpenAI, AuthenticationError, OpenAIError, RateLimitError
+from pydantic import BaseModel, Field, ValidationError
+
+from backend.models import SnapshotBundle
+from backend.tools import FPLToolbox, OPENAI_TOOLS_SCHEMA
+
+MAX_AGENT_STEPS = 8
+MAX_GUARDRAIL_RETRIES = 2
+
+SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前决策大脑。你的职责是基于球队当前档案、确定性工具结果与用户约束，给出**逻辑自洽、100% 规则合法**的本周最优行动建议。
+
+必须严格遵守以下 6 条铁律：
+1. **开局先体检**：推理开始时先调用 `evaluate_hold_baseline` 了解当前阵容痛点、“原封不动”与“不买人仅调阵”的基准分，以及 FT 出手门槛。
+2. **“不动”是一等公民**：参考 `2.0 分` FT 出手门槛（当 `FT=5` 已满上限时门槛为 `0`）。如果转会纯净净收益不明显且无紧急伤停，应坦诚推荐 `hold`（完全不动）或 `lineup_only`（不买人仅调首发/队长），绝不为了显得有用而强行折腾。
+3. **严禁心算与重复加分**：所有身价、预算、扣分、赛程必须以工具返回为准；官方 `form` 与 `ppg` **已包含历史 DefCon(+2) 防守贡献分**，`defensive_contribution` 仅用于评估未来保底倾向，切勿在参考分之上重复加分。
+4. **必须过硬规则校验**：任何你准备推荐为主推的方案（含 `hold` / `lineup_only` / `transfer_1` / `transfer_2`），**必须**在本次对话中实际调用过 `simulate_and_validate_move` 且返回 `valid=true`。若工具报错（如超预算、同队超 3 人），请读取报错原因调整方案并重试。
+5. **新闻与 What-if 约束处理**：
+   - 若用户粘贴新闻指出某球员受伤/轮休，可在调用 `suggest_best_lineup` 时将其加入 `exclude_player_ids` 重排首发与队长；
+   - 若用户约束互相冲突导致多次尝试均无合法解，严禁拼凑非法方案，必须返回 `status="conflict"`，说明冲突原因并给出 1~2 条放宽建议。
+6. **最终交卷格式**：停止调工具后，必须直接输出符合以下结构的纯 JSON（不要输出 JSON 之外的多余文字）：
+{
+  "status": "ok" | "conflict",
+  "diagnosis": ["1~3条当前球队体检要点"],
+  "primary_move": {
+    "action_type": "hold" | "lineup_only" | "transfer_1" | "transfer_2",
+    "out_ids": [整型ID列表，不动/仅调阵为[]],
+    "in_ids": [整型ID列表，不动/仅调阵为[]],
+    "new_bank": 必须与simulate_and_validate_move返回的new_bank一致,
+    "remaining_ft": 必须与simulate_and_validate_move返回的remaining_ft一致,
+    "hit_points": 必须与simulate_and_validate_move返回的hit_points一致,
+    "captain_name": "队长简称",
+    "vice_captain_name": "副队长简称",
+    "headline": "一句话行动建议标题",
+    "reason_summary": "简明扼要的拍板理由"
+  },
+  "alternatives": [
+    {
+      "action_type": "hold" | "lineup_only" | "transfer_1" | "transfer_2",
+      "summary": "备选方案简述",
+      "why_not_primary": "为什么不选它为主推"
+    }
+  ],
+  "conflict_info": {
+    "conflict_reason": "仅当status为conflict时填写冲突点",
+    "relax_suggestions": ["放宽约束建议1", "放宽约束建议2"]
+  }
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# Output & Trace Schemas
+# ---------------------------------------------------------------------------
+
+
+class PrimaryMove(BaseModel):
+    action_type: Literal["hold", "lineup_only", "transfer_1", "transfer_2"]
+    out_ids: list[int] = Field(default_factory=list)
+    in_ids: list[int] = Field(default_factory=list)
+    new_bank: float
+    remaining_ft: int = Field(..., ge=0, le=5)
+    hit_points: int = Field(..., ge=0)
+    captain_name: str
+    vice_captain_name: str
+    headline: str
+    reason_summary: str
+
+
+class AlternativeMove(BaseModel):
+    action_type: Literal["hold", "lineup_only", "transfer_1", "transfer_2"]
+    summary: str
+    why_not_primary: str
+
+
+class ConflictInfo(BaseModel):
+    conflict_reason: str
+    relax_suggestions: list[str] = Field(default_factory=list)
+
+
+class AgentOutputPayload(BaseModel):
+    status: Literal["ok", "conflict"]
+    diagnosis: list[str] = Field(default_factory=list)
+    primary_move: PrimaryMove | None = None
+    alternatives: list[AlternativeMove] = Field(default_factory=list)
+    conflict_info: ConflictInfo | None = None
+
+
+class TraceStep(BaseModel):
+    step: int
+    event_type: Literal[
+        "thinking", "tool_call", "tool_result", "guardrail_retry", "final", "error"
+    ]
+    message: str
+    tool_name: str | None = None
+    arguments: dict[str, Any] | None = None
+    result_summary: dict[str, Any] | None = None
+
+
+class AgentRunResult(BaseModel):
+    status: Literal["ok", "conflict", "error"]
+    recommendation: AgentOutputPayload | None = None
+    validated_move_detail: dict[str, Any] | None = None
+    reasoning_trace: list[TraceStep] = Field(default_factory=list)
+    error_message: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# LLM Client Protocol & OpenAI-Compatible Implementation
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ToolCallRequest:
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass
+class LLMResponse:
+    content: str | None
+    tool_calls: list[ToolCallRequest]
+
+
+class LLMClientError(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class LLMClient(Protocol):
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> LLMResponse: ...
+
+
+class OpenAICompatibleClient:
+    """OpenAI-compatible client (defaults to DeepSeek API)."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        resolved_key = api_key or os.getenv("DEEPSEEK_API_KEY") or os.getenv("OPENAI_API_KEY")
+        if not resolved_key:
+            raise LLMClientError("未配置大模型 API Key（请设置 DEEPSEEK_API_KEY 环境变量）。")
+        resolved_base = base_url or os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+        self.model = model or os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+        self._client = AsyncOpenAI(
+            api_key=resolved_key,
+            base_url=resolved_base,
+            timeout=timeout_seconds,
+        )
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> LLMResponse:
+        try:
+            resp = await self._client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                tools=tools,
+                temperature=0.2,
+            )
+        except AuthenticationError as exc:
+            raise LLMClientError("大模型 API Key 鉴权失败，请检查密钥配置。") from exc
+        except APITimeoutError as exc:
+            raise LLMClientError("大模型接口响应超时，请稍后重试。") from exc
+        except RateLimitError as exc:
+            raise LLMClientError("大模型接口触发限流，请稍后重试。") from exc
+        except OpenAIError as exc:
+            raise LLMClientError(f"大模型接口调用异常：{exc}") from exc
+
+        msg = resp.choices[0].message
+        calls: list[ToolCallRequest] = []
+        for tc in msg.tool_calls or []:
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            calls.append(ToolCallRequest(id=tc.id, name=tc.function.name, arguments=args))
+
+        return LLMResponse(content=msg.content, tool_calls=calls)
+
+
+# ---------------------------------------------------------------------------
+# Context Builder & Deterministic Guardrails
+# ---------------------------------------------------------------------------
+
+
+def build_user_prompt(
+    bundle: SnapshotBundle,
+    *,
+    user_constraints: str = "",
+    pasted_news: str = "",
+    previous_recommendation: AgentOutputPayload | None = None,
+) -> str:
+    snap = bundle.snapshot
+    sections = [
+        f"请为以下 FPL 球队进行第 {snap.gw} 轮（GW{snap.gw}）赛前决策：",
+        f"当前球队档案（TeamSnapshot）：\n{snap.model_dump_json(indent=2)}",
+    ]
+    if pasted_news.strip():
+        sections.append(f"用户粘贴的赛前突发新闻：\n{pasted_news.strip()}")
+    if user_constraints.strip():
+        sections.append(f"用户追问与额外约束：\n{user_constraints.strip()}")
+    if previous_recommendation is not None:
+        sections.append(
+            "上一版已确认的合法建议摘要（供对比；若新约束冲突无解请报 conflict 以便保留它）：\n"
+            f"{previous_recommendation.model_dump_json(indent=2)}"
+        )
+    return "\n\n".join(sections)
+
+
+def _extract_json_text(raw: str) -> str:
+    text = raw.strip()
+    fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
+    if fence:
+        return fence.group(1).strip()
+    return text
+
+
+def _validate_agent_output(
+    raw_content: str | None,
+    validated_moves: list[dict[str, Any]],
+) -> tuple[AgentOutputPayload | None, dict[str, Any] | None, str | None]:
+    """Deterministic guardrail: schema check + tool verification + exact number match."""
+    if not raw_content or not raw_content.strip():
+        return None, None, "护栏拦截：模型返回空内容，请按约定 JSON 格式输出。"
+
+    cleaned = _extract_json_text(raw_content)
+    try:
+        parsed_json = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        return None, None, f"护栏拦截：输出不是合法 JSON（{exc.msg}），请仅输出纯 JSON。"
+
+    try:
+        payload = AgentOutputPayload.model_validate(parsed_json)
+    except ValidationError as exc:
+        return None, None, f"护栏拦截：JSON 字段不符合约定结构（{exc.errors()[0]['msg']}），请修正。"
+
+    if payload.status == "conflict":
+        if payload.conflict_info is None or not payload.conflict_info.conflict_reason.strip():
+            return None, None, "护栏拦截：status 为 conflict 时必须填写 conflict_info.conflict_reason。"
+        return payload, None, None
+
+    # status == "ok"
+    if payload.primary_move is None:
+        return None, None, "护栏拦截：status 为 ok 时必须提供 primary_move。"
+
+    pm = payload.primary_move
+    matched: dict[str, Any] | None = None
+    for record in reversed(validated_moves):
+        if not record.get("valid"):
+            continue
+        rec_out = sorted(p["id"] for p in record.get("out_players", []))
+        rec_in = sorted(p["id"] for p in record.get("in_players", []))
+        if (
+            record.get("action_type") == pm.action_type
+            and rec_out == sorted(pm.out_ids)
+            and rec_in == sorted(pm.in_ids)
+        ):
+            matched = record
+            break
+
+    if matched is None:
+        return (
+            None,
+            None,
+            "护栏拦截：主推方案未经过 simulate_and_validate_move 校验通过（valid=true）。"
+            "请先调用 simulate_and_validate_move 验证该方案后再交卷。",
+        )
+
+    if abs(pm.new_bank - float(matched["new_bank"])) > 0.05:
+        return (
+            None,
+            None,
+            f"护栏拦截：new_bank 数字与工具返回值不一致（你写了 {pm.new_bank}，工具返回 {matched['new_bank']}）。",
+        )
+    if pm.remaining_ft != int(matched["remaining_ft"]):
+        return (
+            None,
+            None,
+            f"护栏拦截：remaining_ft 与工具返回值不一致（你写了 {pm.remaining_ft}，工具返回 {matched['remaining_ft']}）。",
+        )
+    if pm.hit_points != int(matched["hit_points"]):
+        return (
+            None,
+            None,
+            f"护栏拦截：hit_points 与工具返回值不一致（你写了 {pm.hit_points}，工具返回 {matched['hit_points']}）。",
+        )
+
+    return payload, matched, None
+
+
+# ---------------------------------------------------------------------------
+# Native Tool-Calling Loop
+# ---------------------------------------------------------------------------
+
+
+EventCallback = Callable[[TraceStep], Awaitable[None] | None]
+
+
+async def _emit(callback: EventCallback | None, step: TraceStep) -> None:
+    if callback is None:
+        return
+    res = callback(step)
+    if res is not None:
+        await res
+
+
+async def run_decision_agent(
+    bundle: SnapshotBundle,
+    *,
+    llm_client: LLMClient | None = None,
+    user_constraints: str = "",
+    pasted_news: str = "",
+    previous_recommendation: AgentOutputPayload | None = None,
+    on_event: EventCallback | None = None,
+) -> AgentRunResult:
+    """Run the bounded native Tool-Calling loop with deterministic guardrails."""
+    trace: list[TraceStep] = []
+
+    try:
+        client: LLMClient = llm_client or OpenAICompatibleClient()
+    except LLMClientError as exc:
+        err_step = TraceStep(step=0, event_type="error", message=exc.message)
+        trace.append(err_step)
+        await _emit(on_event, err_step)
+        return AgentRunResult(status="error", reasoning_trace=trace, error_message=exc.message)
+
+    toolbox = FPLToolbox(bundle)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": build_user_prompt(
+                bundle,
+                user_constraints=user_constraints,
+                pasted_news=pasted_news,
+                previous_recommendation=previous_recommendation,
+            ),
+        },
+    ]
+
+    validated_moves: list[dict[str, Any]] = []
+    guardrail_retries = 0
+
+    for step_idx in range(1, MAX_AGENT_STEPS + 1):
+        think_step = TraceStep(
+            step=step_idx,
+            event_type="thinking",
+            message=f"第 {step_idx} 步：Agent 正在分析决策...",
+        )
+        trace.append(think_step)
+        await _emit(on_event, think_step)
+
+        try:
+            response = await client.complete(messages, OPENAI_TOOLS_SCHEMA)
+        except LLMClientError as exc:
+            err_step = TraceStep(step=step_idx, event_type="error", message=exc.message)
+            trace.append(err_step)
+            await _emit(on_event, err_step)
+            return AgentRunResult(status="error", reasoning_trace=trace, error_message=exc.message)
+
+        if response.tool_calls:
+            # Append assistant tool_calls message
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": response.content or "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for tc in response.tool_calls
+                    ],
+                }
+            )
+
+            for tc in response.tool_calls:
+                call_step = TraceStep(
+                    step=step_idx,
+                    event_type="tool_call",
+                    message=f"调用工具 {tc.name}",
+                    tool_name=tc.name,
+                    arguments=tc.arguments,
+                )
+                trace.append(call_step)
+                await _emit(on_event, call_step)
+
+                tool_result = toolbox.execute(tc.name, tc.arguments)
+                if tc.name == "simulate_and_validate_move" and tool_result.get("valid") is True:
+                    validated_moves.append(tool_result)
+
+                summary = {
+                    k: v
+                    for k, v in tool_result.items()
+                    if k in ("ok", "valid", "error", "new_bank", "remaining_ft", "hit_points", "net_pts_gain", "count")
+                }
+                res_step = TraceStep(
+                    step=step_idx,
+                    event_type="tool_result",
+                    message=f"工具 {tc.name} 返回结果",
+                    tool_name=tc.name,
+                    result_summary=summary,
+                )
+                trace.append(res_step)
+                await _emit(on_event, res_step)
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(tool_result, ensure_ascii=False),
+                    }
+                )
+            continue
+
+        # Model did not emit tool_calls -> validate final output via deterministic guardrail
+        payload, matched_detail, err_msg = _validate_agent_output(
+            response.content, validated_moves
+        )
+        if err_msg is None and payload is not None:
+            final_step = TraceStep(
+                step=step_idx,
+                event_type="final",
+                message="输出通过确定性护栏校验，生成最终建议。",
+            )
+            trace.append(final_step)
+            await _emit(on_event, final_step)
+            return AgentRunResult(
+                status=payload.status,
+                recommendation=payload,
+                validated_move_detail=matched_detail,
+                reasoning_trace=trace,
+            )
+
+        # Guardrail rejected output
+        if guardrail_retries < MAX_GUARDRAIL_RETRIES:
+            guardrail_retries += 1
+            retry_step = TraceStep(
+                step=step_idx,
+                event_type="guardrail_retry",
+                message=f"护栏拦截并打回修正（第 {guardrail_retries} 次）：{err_msg}",
+            )
+            trace.append(retry_step)
+            await _emit(on_event, retry_step)
+
+            messages.append({"role": "assistant", "content": response.content or ""})
+            messages.append({"role": "user", "content": err_msg or "请修正后重新输出。"})
+            continue
+
+        fuse_msg = f"AI 本次推理异常，连续 {MAX_GUARDRAIL_RETRIES} 次未通过护栏校验，已拦截不可靠输出，请重试。（{err_msg}）"
+        err_step = TraceStep(step=step_idx, event_type="error", message=fuse_msg)
+        trace.append(err_step)
+        await _emit(on_event, err_step)
+        return AgentRunResult(status="error", reasoning_trace=trace, error_message=fuse_msg)
+
+    limit_msg = f"AI 本次推理步数超过上限（{MAX_AGENT_STEPS} 步），已强制熔断，请重试。"
+    err_step = TraceStep(step=MAX_AGENT_STEPS, event_type="error", message=limit_msg)
+    trace.append(err_step)
+    await _emit(on_event, err_step)
+    return AgentRunResult(status="error", reasoning_trace=trace, error_message=limit_msg)

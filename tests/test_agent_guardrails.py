@@ -1,0 +1,310 @@
+"""Unit & guardrail tests for Task 3 (backend.agent)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+from backend.agent import (
+    AgentOutputPayload,
+    LLMClientError,
+    LLMResponse,
+    ToolCallRequest,
+    run_decision_agent,
+)
+from backend.fpl_client import load_demo_snapshot
+
+
+class FakeLLMClient:
+    """Replayable fake LLM client for deterministic testing of Agent loops & guardrails."""
+
+    def __init__(self, responses: list[LLMResponse | Exception]) -> None:
+        self._responses = list(responses)
+        self.calls: list[list[dict[str, Any]]] = []
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> LLMResponse:
+        self.calls.append(list(messages))
+        if not self._responses:
+            raise RuntimeError("FakeLLMClient ran out of scripted responses")
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+
+def _valid_palmer_json() -> str:
+    return json.dumps(
+        {
+            "status": "ok",
+            "diagnosis": ["替补中场 Iroegbunam 伤停", "银行余额充裕 (£7.9m) 且手握 3 FT"],
+            "primary_move": {
+                "action_type": "transfer_1",
+                "out_ids": [12],
+                "in_ids": [16],
+                "new_bank": 1.3,
+                "remaining_ft": 2,
+                "hit_points": 0,
+                "captain_name": "Salah",
+                "vice_captain_name": "Palmer",
+                "headline": "卖掉伤员 Iroegbunam，免扣分买进 Palmer",
+                "reason_summary": "Palmer 近况极佳，净收益远超 2.0 分 FT 出手门槛。",
+            },
+            "alternatives": [
+                {
+                    "action_type": "hold",
+                    "summary": "本周不动并调整首发",
+                    "why_not_primary": "手握 3 FT 且余额充裕，放着高分中场不买浪费得分机会",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Normal case & event streaming callback
+# ---------------------------------------------------------------------------
+
+
+def test_agent_normal_flow_and_streaming_events() -> None:
+    bundle = load_demo_snapshot()
+    events: list[str] = []
+
+    fake = FakeLLMClient(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[ToolCallRequest(id="c1", name="evaluate_hold_baseline", arguments={})],
+            ),
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c2",
+                        name="search_transfer_candidates",
+                        arguments={"position": "MID", "max_price": 12.3},
+                    )
+                ],
+            ),
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c3",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]},
+                    )
+                ],
+            ),
+            LLMResponse(content=_valid_palmer_json(), tool_calls=[]),
+        ]
+    )
+
+    result = asyncio.run(
+        run_decision_agent(
+            bundle,
+            llm_client=fake,
+            on_event=lambda step: events.append(step.event_type),
+        )
+    )
+
+    assert result.status == "ok"
+    assert result.recommendation is not None
+    assert result.recommendation.primary_move is not None
+    assert result.recommendation.primary_move.in_ids == [16]
+    assert result.validated_move_detail is not None
+    assert result.validated_move_detail["new_bank"] == 1.3
+    assert "tool_call" in events
+    assert "tool_result" in events
+    assert events[-1] == "final"
+
+
+# ---------------------------------------------------------------------------
+# 2. Boundary cases: self-correction & conflict handling
+# ---------------------------------------------------------------------------
+
+
+def test_agent_self_corrects_after_club_limit_error() -> None:
+    bundle = load_demo_snapshot()
+    # Step 1: AI tries to buy 4th ARS player (Saliba id=19 for Gvardiol id=5) -> tool rejects!
+    # Step 2: AI reads error, switches to Palmer(16) for Iroegbunam(12) -> valid!
+    # Step 3: AI outputs final JSON.
+    fake = FakeLLMClient(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c1",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_1", "out_ids": [5], "in_ids": [19]},
+                    )
+                ],
+            ),
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c2",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]},
+                    )
+                ],
+            ),
+            LLMResponse(content=_valid_palmer_json(), tool_calls=[]),
+        ]
+    )
+
+    result = asyncio.run(run_decision_agent(bundle, llm_client=fake))
+    assert result.status == "ok"
+    # Verify the first tool_result in trace recorded valid=False (self-correction occurred)
+    tool_results = [s for s in result.reasoning_trace if s.event_type == "tool_result"]
+    assert tool_results[0].result_summary is not None
+    assert tool_results[0].result_summary["valid"] is False
+    assert tool_results[1].result_summary is not None
+    assert tool_results[1].result_summary["valid"] is True
+
+
+def test_agent_returns_conflict_with_relax_suggestions() -> None:
+    bundle = load_demo_snapshot()
+    prev = AgentOutputPayload.model_validate_json(_valid_palmer_json())
+
+    conflict_json = json.dumps(
+        {
+            "status": "conflict",
+            "diagnosis": ["当前约束无法同时满足"],
+            "conflict_info": {
+                "conflict_reason": "要求不卖任何高价球员且 0 扣分，但可用预算不足以买进目标双核心。",
+                "relax_suggestions": ["允许消耗 -4 扣分做双笔转会", "放宽预算限制，改选 £8.5m 以下前锋"],
+            },
+        },
+        ensure_ascii=False,
+    )
+
+    fake = FakeLLMClient([LLMResponse(content=conflict_json, tool_calls=[])])
+    result = asyncio.run(
+        run_decision_agent(
+            bundle,
+            llm_client=fake,
+            user_constraints="不准卖任何人但必须买进 Isak 和 Palmer",
+            previous_recommendation=prev,
+        )
+    )
+    assert result.status == "conflict"
+    assert result.recommendation is not None
+    assert result.recommendation.conflict_info is not None
+    assert len(result.recommendation.conflict_info.relax_suggestions) == 2
+
+
+# ---------------------------------------------------------------------------
+# 3. Failure / Guardrail & Circuit-Breaker cases
+# ---------------------------------------------------------------------------
+
+
+def test_guardrail_blocks_unvalidated_move_then_recovers() -> None:
+    bundle = load_demo_snapshot()
+    # Step 1: AI tries to submit JSON without calling simulate_and_validate_move -> guardrail rejects!
+    # Step 2: AI calls simulate_and_validate_move -> valid
+    # Step 3: AI submits JSON -> passes!
+    fake = FakeLLMClient(
+        [
+            LLMResponse(content=_valid_palmer_json(), tool_calls=[]),
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c1",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]},
+                    )
+                ],
+            ),
+            LLMResponse(content=_valid_palmer_json(), tool_calls=[]),
+        ]
+    )
+
+    result = asyncio.run(run_decision_agent(bundle, llm_client=fake))
+    assert result.status == "ok"
+    retries = [s for s in result.reasoning_trace if s.event_type == "guardrail_retry"]
+    assert len(retries) == 1
+    assert "simulate_and_validate_move" in retries[0].message
+
+
+def test_guardrail_catches_hallucinated_hit_points_and_fuses_after_2_retries() -> None:
+    bundle = load_demo_snapshot()
+    bundle.snapshot.free_transfers = 1  # So transfer_2 incurs hit_points = 4
+
+    hallucinated_json = json.dumps(
+        {
+            "status": "ok",
+            "diagnosis": ["需要双换"],
+            "primary_move": {
+                "action_type": "transfer_2",
+                "out_ids": [12, 14],
+                "in_ids": [18, 17],
+                "new_bank": 3.1,
+                "remaining_ft": 0,
+                "hit_points": 0,  # HALLUCINATED! Tool returned 4
+                "captain_name": "Salah",
+                "vice_captain_name": "Haaland",
+                "headline": "双换升级",
+                "reason_summary": "免扣分双换",
+            },
+        },
+        ensure_ascii=False,
+    )
+
+    fake = FakeLLMClient(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c1",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_2", "out_ids": [12, 14], "in_ids": [18, 17]},
+                    )
+                ],
+            ),
+            # 3 bad attempts (initial + 2 retries) -> should fuse!
+            LLMResponse(content=hallucinated_json, tool_calls=[]),
+            LLMResponse(content=hallucinated_json, tool_calls=[]),
+            LLMResponse(content=hallucinated_json, tool_calls=[]),
+        ]
+    )
+
+    result = asyncio.run(run_decision_agent(bundle, llm_client=fake))
+    assert result.status == "error"
+    assert result.error_message is not None
+    assert "hit_points" in result.error_message
+
+
+def test_circuit_breaker_at_8_steps_and_api_timeout() -> None:
+    bundle = load_demo_snapshot()
+
+    # 8 consecutive tool calls without stopping
+    loop_forever = [
+        LLMResponse(
+            content=None,
+            tool_calls=[ToolCallRequest(id=f"c{i}", name="evaluate_hold_baseline", arguments={})],
+        )
+        for i in range(8)
+    ]
+    res_loop = asyncio.run(run_decision_agent(bundle, llm_client=FakeLLMClient(loop_forever)))
+    assert res_loop.status == "error"
+    assert "8 步" in (res_loop.error_message or "")
+
+    # API timeout
+    res_timeout = asyncio.run(
+        run_decision_agent(
+            bundle,
+            llm_client=FakeLLMClient([LLMClientError("大模型接口响应超时，请稍后重试。")]),
+        )
+    )
+    assert res_timeout.status == "error"
+    assert "超时" in (res_timeout.error_message or "")
