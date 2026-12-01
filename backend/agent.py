@@ -194,8 +194,10 @@ class OpenAICompatibleClient:
         for tc in msg.tool_calls or []:
             try:
                 args = json.loads(tc.function.arguments or "{}")
+                if not isinstance(args, dict):
+                    args = {"__invalid_args__": args}
             except json.JSONDecodeError:
-                args = {}
+                args = {"__invalid_json__": tc.function.arguments}
             calls.append(ToolCallRequest(id=tc.id, name=tc.function.name, arguments=args))
 
         return LLMResponse(content=msg.content, tool_calls=calls)
@@ -241,6 +243,7 @@ def _extract_json_text(raw: str) -> str:
 def _validate_agent_output(
     raw_content: str | None,
     validated_moves: list[dict[str, Any]],
+    called_tools: set[str] | None = None,
 ) -> tuple[AgentOutputPayload | None, dict[str, Any] | None, str | None]:
     """Deterministic guardrail: schema check + tool verification + exact number match."""
     if not raw_content or not raw_content.strip():
@@ -258,6 +261,12 @@ def _validate_agent_output(
         return None, None, f"护栏拦截：JSON 字段不符合约定结构（{exc.errors()[0]['msg']}），请修正。"
 
     if payload.status == "conflict":
+        if not called_tools:
+            return (
+                None,
+                None,
+                "护栏拦截：不能在未调用任何工具核实的情况下直接判定为冲突，请先调用 evaluate_hold_baseline 或相关工具核实后再给出结论。",
+            )
         if payload.conflict_info is None or not payload.conflict_info.conflict_reason.strip():
             return None, None, "护栏拦截：status 为 conflict 时必须填写 conflict_info.conflict_reason。"
         return payload, None, None
@@ -307,6 +316,34 @@ def _validate_agent_output(
             None,
             f"护栏拦截：hit_points 与工具返回值不一致（你写了 {pm.hit_points}，工具返回 {matched['hit_points']}）。",
         )
+
+    lineup = matched.get("lineup") or {}
+    starter_names = {
+        str(p.get("name", "")).strip().lower()
+        for p in lineup.get("starters", [])
+        if p.get("name")
+    }
+    cap_norm = pm.captain_name.strip().lower()
+    vc_norm = pm.vice_captain_name.strip().lower()
+    if starter_names:
+        if cap_norm not in starter_names:
+            return (
+                None,
+                None,
+                f"护栏拦截：队长 '{pm.captain_name}' 不在合法首发 11 人中，请从 simulate_and_validate_move 返回的首发名单中选择。",
+            )
+        if vc_norm not in starter_names:
+            return (
+                None,
+                None,
+                f"护栏拦截：副队长 '{pm.vice_captain_name}' 不在合法首发 11 人中，请从 simulate_and_validate_move 返回的首发名单中选择。",
+            )
+        if cap_norm == vc_norm:
+            return (
+                None,
+                None,
+                "护栏拦截：队长和副队长不能是同一名球员，请分别指定。",
+            )
 
     return payload, matched, None
 
@@ -362,6 +399,7 @@ async def run_decision_agent(
     ]
 
     validated_moves: list[dict[str, Any]] = []
+    called_tools: set[str] = set()
     guardrail_retries = 0
 
     for step_idx in range(1, MAX_AGENT_STEPS + 1):
@@ -402,6 +440,7 @@ async def run_decision_agent(
             )
 
             for tc in response.tool_calls:
+                called_tools.add(tc.name)
                 call_step = TraceStep(
                     step=step_idx,
                     event_type="tool_call",
@@ -442,7 +481,7 @@ async def run_decision_agent(
 
         # Model did not emit tool_calls -> validate final output via deterministic guardrail
         payload, matched_detail, err_msg = _validate_agent_output(
-            response.content, validated_moves
+            response.content, validated_moves, called_tools=called_tools
         )
         if err_msg is None and payload is not None:
             final_step = TraceStep(

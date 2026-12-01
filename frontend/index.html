@@ -235,11 +235,12 @@
             <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:8px;">
               <label class="muted">可用 FT (1~5):</label>
               <input id="calFtInput" type="number" min="1" max="5" style="width:70px;" />
-              <label class="muted">球员ID:</label>
-              <input id="calPidInput" type="number" placeholder="如 9" style="width:80px;" />
+              <label class="muted">球员:</label>
+              <select id="calPidSelect" style="max-width:190px;"><option value="">不修改球员卖出价</option></select>
               <label class="muted">官网卖出价(£m):</label>
               <input id="calPriceInput" type="number" step="0.1" placeholder="12.6" style="width:90px;" />
               <button class="primary" onclick="submitCalibration()">保存并重算</button>
+              <button onclick="resetCalibration()">重置校准</button>
             </div>
           </div>
 
@@ -401,20 +402,37 @@
       document.getElementById('statChips').textContent = snap.available_chips.join(', ') || '无';
       document.getElementById('calFtInput').value = snap.free_transfers;
 
+      const sel = document.getElementById('calPidSelect');
+      if (sel) {
+        const opts = snap.players.map(p =>
+          `<option value="${p.id}">${escapeHtml(p.name)} (${escapeHtml(p.team)}) £${p.selling_price.toFixed(1)}m${p.price_is_estimated ? ' [估]' : ''}</option>`
+        ).join('');
+        sel.innerHTML = `<option value="">不修改球员卖出价</option>${opts}`;
+      }
+
       renderSquad(snap);
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function fdrPills(arr) {
       return (arr || []).map(item => {
         const m = item.match(/,(\d+)\)/);
         const lvl = m ? m[1] : '3';
-        return `<span class="fdr fdr-${lvl}">${item}</span>`;
+        return `<span class="fdr fdr-${lvl}">${escapeHtml(item)}</span>`;
       }).join('');
     }
 
     function statusBadge(p) {
       if (p.status === 'a') return '<span style="color:var(--accent);">● 可用</span>';
-      return `<span class="badge inj" title="${p.news || ''}">${p.status.toUpperCase()} ${p.chance_of_playing ?? 0}%</span>`;
+      return `<span class="badge inj" title="${escapeHtml(p.news || '')}">${escapeHtml(p.status.toUpperCase())} ${p.chance_of_playing ?? 0}%</span>`;
     }
 
     function renderSquad(snap) {
@@ -475,7 +493,8 @@
     async function submitCalibration() {
       if (!state.teamId) return;
       const ft = parseInt(document.getElementById('calFtInput').value, 10);
-      const pid = parseInt(document.getElementById('calPidInput').value, 10);
+      const pidVal = document.getElementById('calPidSelect')?.value || '';
+      const pid = parseInt(pidVal, 10);
       const price = parseFloat(document.getElementById('calPriceInput').value);
       const body = { team_id: state.teamId, calibrated_ft: isNaN(ft) ? null : ft };
       if (!isNaN(pid) && !isNaN(price)) body.selling_price_overrides = { [pid]: price };
@@ -483,13 +502,32 @@
       const resp = await fetch('/api/calibrate', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
       });
-      const data = await resp.json();
-      if (resp.ok && data.snapshot) {
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        alert(data.detail || '校准保存失败，请检查输入范围（FT 需在 1~5 之间）。');
+        return;
+      }
+      if (data.snapshot) {
         state.snapshot = data.snapshot;
         renderSnapshot(data.snapshot);
         document.getElementById('calDrawer').classList.add('hidden');
         runAgent(false);
       }
+    }
+
+    async function resetCalibration() {
+      if (!state.teamId) return;
+      const resp = await fetch('/api/calibrate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ team_id: state.teamId, reset: true }),
+      });
+      if (!resp.ok) {
+        alert('重置校准失败，请稍后重试。');
+        return;
+      }
+      document.getElementById('calDrawer').classList.add('hidden');
+      loadTeam(state.demo);
     }
 
     function quickAsk(text) {
@@ -536,13 +574,14 @@
         if (!resp.ok) {
           const errData = await resp.json().catch(() => ({}));
           errBox.classList.remove('hidden');
-          errBox.innerHTML = `${errData.detail || '请求被拒绝，请稍后重试。'} <button style="margin-left:8px;" onclick="runAgent(${isFollowUp})">重试</button>`;
+          errBox.innerHTML = `${escapeHtml(errData.detail || '请求被拒绝，请稍后重试。')} <button style="margin-left:8px;" onclick="runAgent(${isFollowUp})">重试</button>`;
           return;
         }
 
         const reader = resp.body.getReader();
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
+        let receivedTerminal = false;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -550,7 +589,13 @@
           buffer += decoder.decode(value, { stream: true });
           const parts = buffer.split('\n\n');
           buffer = parts.pop() || '';
-          for (const part of parts) handleSseBlock(part, isFollowUp);
+          for (const part of parts) {
+            if (handleSseBlock(part, isFollowUp)) receivedTerminal = true;
+          }
+        }
+        if (!receivedTerminal) {
+          errBox.classList.remove('hidden');
+          errBox.innerHTML = `推演流意外提前结束，未收到最终结果，请重试。 <button style="margin-left:8px;" onclick="runAgent(${isFollowUp})">重试</button>`;
         }
       } catch (err) {
         errBox.classList.remove('hidden');
@@ -560,6 +605,10 @@
       }
     }
 
+    function dismissConflict() {
+      document.getElementById('conflictBox').classList.add('hidden');
+    }
+
     function handleSseBlock(block, isFollowUp) {
       let ev = 'message';
       let dataStr = '{}';
@@ -567,61 +616,75 @@
         if (line.startsWith('event: ')) ev = line.slice(7).trim();
         else if (line.startsWith('data: ')) dataStr = line.slice(6).trim();
       }
-      const data = JSON.parse(dataStr);
+      let data = {};
+      try {
+        data = JSON.parse(dataStr);
+      } catch (e) {
+        return false;
+      }
       const stepLog = document.getElementById('stepLog');
 
       if (ev === 'step') {
         const div = document.createElement('div');
         div.className = 'step-item';
-        div.innerHTML = `<strong>[Step ${data.step}]</strong> ${data.message}`;
+        div.innerHTML = `<strong>[Step ${escapeHtml(data.step)}]</strong> ${escapeHtml(data.message)}`;
         stepLog.appendChild(div);
         stepLog.scrollTop = stepLog.scrollHeight;
+        return false;
       } else if (ev === 'error') {
         const errBox = document.getElementById('agentErrorBox');
         errBox.classList.remove('hidden');
-        errBox.innerHTML = `${data.error_message} <button style="margin-left:8px;" onclick="runAgent(${isFollowUp})">重试</button>`;
+        errBox.innerHTML = `${escapeHtml(data.error_message || '推演异常')} <button style="margin-left:8px;" onclick="runAgent(${isFollowUp})">重试</button>`;
+        return true;
       } else if (ev === 'final') {
         if (data.status === 'conflict') {
           const c = data.recommendation?.conflict_info || {};
           const conflictBox = document.getElementById('conflictBox');
           conflictBox.classList.remove('hidden');
           conflictBox.innerHTML = `
-            <strong>⚠️ 约束冲突，已为你保留上一版合法建议：</strong><br/>
-            ${c.conflict_reason || '约束条件互相冲突，无法生成合法方案。'}
-            <ul style="margin:6px 0 0 18px;">${(c.relax_suggestions || []).map(s => `<li>${s}</li>`).join('')}</ul>`;
-          return;
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px;">
+              <strong>⚠️ 约束冲突，已为你保留上一版合法建议：</strong>
+              <button onclick="dismissConflict()">关闭并保留旧建议</button>
+            </div>
+            ${escapeHtml(c.conflict_reason || '约束条件互相冲突，无法生成合法方案。')}
+            <ul style="margin:6px 0 0 18px;">${(c.relax_suggestions || []).map(s => `<li>${escapeHtml(s)}</li>`).join('')}</ul>`;
+          refreshHistoryOnly();
+          return true;
         }
         state.lastRunId = data.run_id;
         state.lastFinalData = data;
         renderRecommendation(data);
+        refreshHistoryOnly();
+        return true;
       }
+      return false;
     }
 
     function renderRecommendation(data) {
       const rec = data.recommendation;
       const pm = rec.primary_move;
       const traceHtml = (data.reasoning_trace || []).map(s =>
-        `<div class="step-item"><strong>[${s.event_type}]</strong> ${s.message} ${s.arguments ? `<code>${JSON.stringify(s.arguments)}</code>` : ''}</div>`
+        `<div class="step-item"><strong>[${escapeHtml(s.event_type)}]</strong> ${escapeHtml(s.message)} ${s.arguments ? `<code>${escapeHtml(JSON.stringify(s.arguments))}</code>` : ''}</div>`
       ).join('');
       const altsHtml = (rec.alternatives || []).map(a =>
         `<div style="background:var(--surface-2); border:1px solid var(--border); border-radius:8px; padding:10px; margin-top:6px; font-size:13px;">
-          <strong>备选 (${a.action_type})：</strong>${a.summary}<br/><span class="muted">不选原因：${a.why_not_primary}</span>
+          <strong>备选 (${escapeHtml(a.action_type)})：</strong>${escapeHtml(a.summary)}<br/><span class="muted">不选原因：${escapeHtml(a.why_not_primary)}</span>
         </div>`
       ).join('');
 
       document.getElementById('recContainer').innerHTML = `
         <div class="rec-box">
-          <div class="rec-headline">${pm.headline}</div>
+          <div class="rec-headline">${escapeHtml(pm.headline)}</div>
           <div style="display:flex; gap:14px; flex-wrap:wrap; font-size:13px; margin-bottom:8px;">
-            <span>动作: <strong>${pm.action_type}</strong></span>
+            <span>动作: <strong>${escapeHtml(pm.action_type)}</strong></span>
             <span>剩余额: <strong>£${pm.new_bank.toFixed(1)}m</strong></span>
             <span>剩 FT: <strong>${pm.remaining_ft}</strong></span>
             <span>扣分: <strong>-${pm.hit_points}</strong></span>
-            <span>队长: <strong>${pm.captain_name}</strong> (副: ${pm.vice_captain_name})</span>
+            <span>队长: <strong>${escapeHtml(pm.captain_name)}</strong> (副: ${escapeHtml(pm.vice_captain_name)})</span>
           </div>
-          <p style="margin:6px 0; font-size:13.5px;">${pm.reason_summary}</p>
+          <p style="margin:6px 0; font-size:13.5px;">${escapeHtml(pm.reason_summary)}</p>
           <ul style="margin:6px 0 0 18px; font-size:12.5px; color:var(--muted);">
-            ${(rec.diagnosis || []).map(d => `<li>${d}</li>`).join('')}
+            ${(rec.diagnosis || []).map(d => `<li>${escapeHtml(d)}</li>`).join('')}
           </ul>
           <details>
             <summary>View Reasoning（查看完整工具调用与自修正轨迹）</summary>
@@ -638,6 +701,15 @@
       `;
     }
 
+    async function refreshHistoryOnly() {
+      if (!state.teamId) return;
+      const resp = await fetch(`/api/history/${state.teamId}`);
+      if (resp.ok) {
+        const data = await resp.json();
+        renderHistory(data.history || []);
+      }
+    }
+
     async function confirmDecision(action) {
       if (!state.lastRunId) return;
       const resp = await fetch('/api/decision/confirm', {
@@ -646,34 +718,59 @@
       });
       if (resp.ok) {
         document.getElementById('confirmMsg').textContent = `✅ 已记录（${action}），请前往 FPL 官网手动执行`;
+        refreshHistoryOnly();
       }
     }
 
     function renderHistory(items) {
       const box = document.getElementById('historyContainer');
       if (!items.length) { box.innerHTML = '<div class="muted">暂无历史决策记录。</div>'; return; }
-      box.innerHTML = items.map(item => `
-        <div class="player-item" style="margin-bottom:8px;">
+      const tagOptions = [
+        ['', '无问题标签'],
+        ['missed_news', 'missed_news（漏看新闻）'],
+        ['bad_hold', 'bad_hold（不该不动）'],
+        ['bad_transfer', 'bad_transfer（换人失误）'],
+        ['captain_miss', 'captain_miss（队长失误）'],
+        ['price_or_ft_drift', 'price_or_ft_drift（价格/FT偏差）'],
+      ];
+      box.innerHTML = items.map(item => {
+        const rev = item.review;
+        const curTag = rev ? (rev.bad_case_tag || '') : '';
+        const optsHtml = tagOptions.map(([val, label]) =>
+          `<option value="${val}" ${curTag === val ? 'selected' : ''}>${label}</option>`
+        ).join('');
+        return `
+        <div class="player-item" style="margin-bottom:8px; flex-wrap:wrap; gap:8px;">
           <div>
-            <strong>GW${item.gw}</strong> · ${item.headline}
-            <span class="badge">${item.user_action}</span>
+            <strong>GW${item.gw}</strong> · ${escapeHtml(item.headline)}
+            <span class="badge">${escapeHtml(item.user_action)}</span>
+            ${rev ? `<span class="badge c">实际 ${rev.actual_points}分 vs 不动 ${rev.hold_baseline_points}分 (Δ ${rev.delta >= 0 ? '+' : ''}${rev.delta})</span>` : ''}
           </div>
-          <div>
-            ${item.review
-              ? `<span class="badge c">实际 ${item.review.actual_points}分 vs 不动 ${item.review.hold_baseline_points}分 (Δ ${item.review.delta >= 0 ? '+' : ''}${item.review.delta})</span>`
-              : `<button onclick="manualReview('${item.run_id}')">立即复盘</button>`}
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <input id="pts-${item.run_id}" type="number" placeholder="手动实际分" value="${rev ? rev.actual_points : ''}" style="width:92px;" />
+            <select id="tag-${item.run_id}">${optsHtml}</select>
+            <button onclick="manualReview('${item.run_id}')">${rev ? '更新复盘/标签' : '立即复盘'}</button>
           </div>
-        </div>`).join('');
+        </div>`;
+      }).join('');
     }
 
     async function manualReview(runId) {
+      const ptsEl = document.getElementById(`pts-${runId}`);
+      const tagEl = document.getElementById(`tag-${runId}`);
+      const manualPts = ptsEl && ptsEl.value !== '' ? parseInt(ptsEl.value, 10) : null;
+      const badCaseTag = tagEl ? tagEl.value : '';
       const resp = await fetch('/api/review', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ run_id: runId }),
+        body: JSON.stringify({
+          run_id: runId,
+          manual_actual_points: Number.isNaN(manualPts) ? null : manualPts,
+          bad_case_tag: badCaseTag,
+        }),
       });
-      const data = await resp.json();
+      const data = await resp.json().catch(() => ({}));
       if (!resp.ok) { alert(data.detail || '暂不可复盘'); return; }
-      loadTeam(state.demo);
+      await refreshHistoryOnly();
     }
   </script>
 </body>

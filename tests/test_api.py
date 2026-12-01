@@ -168,7 +168,13 @@ def test_agent_run_conflict_preserves_previous_run(tmp_path: Path) -> None:
     )
     app = _make_test_app(
         tmp_path,
-        llm_responses=[LLMResponse(content=conflict_json, tool_calls=[])],
+        llm_responses=[
+            LLMResponse(
+                content=None,
+                tool_calls=[ToolCallRequest(id="c1", name="evaluate_hold_baseline", arguments={})],
+            ),
+            LLMResponse(content=conflict_json, tool_calls=[]),
+        ],
     )
     client = TestClient(app)
     client.post("/api/snapshot", json={"team_id_or_url": "", "demo": True})

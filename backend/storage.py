@@ -30,6 +30,7 @@ class StorageError(Exception):
 class TeamCalibration(BaseModel):
     team_id: int
     calibrated_ft: int | None = Field(default=None, ge=1, le=5)
+    calibrated_ft_gw: int | None = None
     selling_price_overrides: dict[int, float] = Field(default_factory=dict)
     updated_at: str
 
@@ -65,12 +66,14 @@ def _now_iso() -> str:
 def apply_calibration(
     snapshot: TeamSnapshot, calibration: TeamCalibration | None
 ) -> TeamSnapshot:
-    """Return a copy of TeamSnapshot with saved FT & selling price overrides applied."""
+    """Return a copy of TeamSnapshot with saved FT (matching GW) & selling price overrides applied."""
     if calibration is None:
         return snapshot
 
     updated = snapshot.model_copy(deep=True)
-    if calibration.calibrated_ft is not None:
+    if calibration.calibrated_ft is not None and (
+        calibration.calibrated_ft_gw is None or calibration.calibrated_ft_gw == snapshot.gw
+    ):
         updated.free_transfers = calibration.calibrated_ft
         updated.ft_is_calibrated = True
 
@@ -93,6 +96,7 @@ class SQLiteStorage:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
     def _init_db(self) -> None:
@@ -102,6 +106,7 @@ class SQLiteStorage:
                 CREATE TABLE IF NOT EXISTS team_calibrations (
                     team_id INTEGER PRIMARY KEY,
                     calibrated_ft INTEGER,
+                    calibrated_ft_gw INTEGER,
                     selling_price_overrides TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL
                 );
@@ -134,6 +139,12 @@ class SQLiteStorage:
                 );
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(team_calibrations)").fetchall()
+            }
+            if "calibrated_ft_gw" not in cols:
+                conn.execute("ALTER TABLE team_calibrations ADD COLUMN calibrated_ft_gw INTEGER")
 
     # ------------------------------------------------------------------
     # Table 1: team_calibrations
@@ -143,10 +154,30 @@ class SQLiteStorage:
         team_id: int,
         *,
         calibrated_ft: int | None = None,
+        calibrated_ft_gw: int | None = None,
         selling_price_overrides: dict[int, float] | None = None,
+        reset: bool = False,
     ) -> TeamCalibration:
+        if reset:
+            now = _now_iso()
+            with self._connect() as conn:
+                conn.execute("DELETE FROM team_calibrations WHERE team_id = ?", (team_id,))
+            return TeamCalibration(
+                team_id=team_id,
+                calibrated_ft=None,
+                calibrated_ft_gw=None,
+                selling_price_overrides={},
+                updated_at=now,
+            )
+
         existing = self.get_calibration(team_id)
-        merged_ft = calibrated_ft if calibrated_ft is not None else (existing.calibrated_ft if existing else None)
+        if calibrated_ft is not None:
+            merged_ft: int | None = calibrated_ft
+            merged_ft_gw: int | None = calibrated_ft_gw
+        else:
+            merged_ft = existing.calibrated_ft if existing else None
+            merged_ft_gw = existing.calibrated_ft_gw if existing else None
+
         merged_prices = dict(existing.selling_price_overrides) if existing else {}
         if selling_price_overrides:
             for pid, price in selling_price_overrides.items():
@@ -156,16 +187,20 @@ class SQLiteStorage:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO team_calibrations (team_id, calibrated_ft, selling_price_overrides, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO team_calibrations (
+                    team_id, calibrated_ft, calibrated_ft_gw, selling_price_overrides, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(team_id) DO UPDATE SET
                     calibrated_ft = excluded.calibrated_ft,
+                    calibrated_ft_gw = excluded.calibrated_ft_gw,
                     selling_price_overrides = excluded.selling_price_overrides,
                     updated_at = excluded.updated_at
                 """,
                 (
                     team_id,
                     merged_ft,
+                    merged_ft_gw,
                     json.dumps({str(k): v for k, v in merged_prices.items()}),
                     now,
                 ),
@@ -173,6 +208,7 @@ class SQLiteStorage:
         return TeamCalibration(
             team_id=team_id,
             calibrated_ft=merged_ft,
+            calibrated_ft_gw=merged_ft_gw,
             selling_price_overrides=merged_prices,
             updated_at=now,
         )
@@ -188,6 +224,7 @@ class SQLiteStorage:
         return TeamCalibration(
             team_id=int(row["team_id"]),
             calibrated_ft=row["calibrated_ft"],
+            calibrated_ft_gw=row["calibrated_ft_gw"],
             selling_price_overrides={int(k): float(v) for k, v in raw_overrides.items()},
             updated_at=row["updated_at"],
         )
@@ -305,8 +342,13 @@ class SQLiteStorage:
                 """
                 SELECT d.* FROM decision_runs d
                 LEFT JOIN post_gw_reviews r ON d.run_id = r.run_id
-                WHERE d.team_id = ? AND r.run_id IS NULL
-                ORDER BY d.created_at DESC
+                WHERE d.team_id = ?
+                  AND r.run_id IS NULL
+                  AND d.validated_move_json IS NOT NULL
+                  AND d.user_action != 'ignored'
+                ORDER BY
+                  CASE WHEN d.user_action IN ('adopted_move', 'adopted_hold') THEN 0 ELSE 1 END,
+                  d.created_at DESC
                 LIMIT ?
                 """,
                 (team_id, limit),
@@ -474,10 +516,17 @@ def compute_post_gw_review(
 
     if manual_actual_points is not None:
         actual_pts = int(manual_actual_points)
-    elif run.user_action == "adopted_hold":
+    elif run.user_action in ("adopted_hold", "ignored"):
+        actual_pts = hold_pts
+    elif (
+        run.recommendation is not None
+        and run.recommendation.primary_move is not None
+        and run.recommendation.primary_move.action_type == "hold"
+    ):
         actual_pts = hold_pts
     elif (
         run.validated_move_detail is not None
+        and run.validated_move_detail.get("action_type") != "hold"
         and "lineup" in run.validated_move_detail
     ):
         lineup = run.validated_move_detail["lineup"]

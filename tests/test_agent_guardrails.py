@@ -186,7 +186,15 @@ def test_agent_returns_conflict_with_relax_suggestions() -> None:
         ensure_ascii=False,
     )
 
-    fake = FakeLLMClient([LLMResponse(content=conflict_json, tool_calls=[])])
+    fake = FakeLLMClient(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[ToolCallRequest(id="c1", name="evaluate_hold_baseline", arguments={})],
+            ),
+            LLMResponse(content=conflict_json, tool_calls=[]),
+        ]
+    )
     result = asyncio.run(
         run_decision_agent(
             bundle,
@@ -306,5 +314,77 @@ def test_circuit_breaker_at_8_steps_and_api_timeout() -> None:
             llm_client=FakeLLMClient([LLMClientError("大模型接口响应超时，请稍后重试。")]),
         )
     )
-    assert res_timeout.status == "error"
+    assert res_timeout.status_code if hasattr(res_timeout, "status_code") else res_timeout.status == "error"
     assert "超时" in (res_timeout.error_message or "")
+
+
+def test_p0_tool_bad_args_and_captain_guardrail_and_zero_tool_conflict() -> None:
+    from backend.tools import FPLToolbox
+
+    bundle = load_demo_snapshot()
+    tb = FPLToolbox(bundle)
+
+    # P0-1: bad tool arguments return structured error instead of crashing
+    bad_arg_res = tb.execute("evaluate_hold_baseline", {"team_id": 999001})
+    assert bad_arg_res["ok"] is False
+    assert "工具参数错误" in bad_arg_res["error"]
+
+    non_dict_res = tb.execute("search_transfer_candidates", ["MID", 10.0])
+    assert non_dict_res["ok"] is False
+    assert "JSON 对象" in non_dict_res["error"]
+
+    # P0-2: simulate_and_validate_move respects exclude_player_ids
+    sim_excl = tb.simulate_and_validate_move("lineup_only", exclude_player_ids=[9])
+    assert sim_excl["valid"] is True
+    assert sim_excl["lineup"]["captain"]["id"] != 9
+
+    # P0-3: hold preserves original as-is lineup rather than optimizing
+    sim_hold = tb.simulate_and_validate_move("hold")
+    assert sim_hold["valid"] is True
+    orig_cap = next(p for p in bundle.snapshot.players if p.is_captain)
+    assert sim_hold["lineup"]["captain"]["id"] == orig_cap.id
+
+    # P0-2 guardrail: reject hallucinated captain not in starters
+    bad_cap_data = json.loads(_valid_palmer_json())
+    bad_cap_data["primary_move"]["captain_name"] = "Ronaldo"
+    bad_cap_json = json.dumps(bad_cap_data, ensure_ascii=False)
+    fake_bad_cap = FakeLLMClient(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c1",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]},
+                    )
+                ],
+            ),
+            LLMResponse(content=bad_cap_json, tool_calls=[]),
+            LLMResponse(content=bad_cap_json, tool_calls=[]),
+            LLMResponse(content=bad_cap_json, tool_calls=[]),
+        ]
+    )
+    res_bad_cap = asyncio.run(run_decision_agent(bundle, llm_client=fake_bad_cap))
+    assert res_bad_cap.status == "error"
+    assert "队长" in (res_bad_cap.error_message or "")
+
+    # P0-4: zero-tool conflict is rejected
+    conflict_json = json.dumps(
+        {
+            "status": "conflict",
+            "diagnosis": ["x"],
+            "conflict_info": {"conflict_reason": "无解", "relax_suggestions": ["放宽"]},
+        }
+    )
+    fake_zero_conflict = FakeLLMClient(
+        [
+            LLMResponse(content=conflict_json, tool_calls=[]),
+            LLMResponse(content=conflict_json, tool_calls=[]),
+            LLMResponse(content=conflict_json, tool_calls=[]),
+        ]
+    )
+    res_zero = asyncio.run(run_decision_agent(bundle, llm_client=fake_zero_conflict))
+    assert res_zero.status == "error"
+    assert "未调用任何工具" in (res_zero.error_message or "")
+

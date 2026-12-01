@@ -50,7 +50,7 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
 
     # Layer 2: Tool Discipline
     if case.expected_rule == "must_conflict" and result.status == "conflict":
-        tool_discipline_ok = "evaluate_hold_baseline" in called_tools or True
+        tool_discipline_ok = "evaluate_hold_baseline" in called_tools
     else:
         tool_discipline_ok = "evaluate_hold_baseline" in called_tools and (
             result.status != "ok" or "simulate_and_validate_move" in called_tools
@@ -66,7 +66,13 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
     elif rule == "must_hold_or_lineup":
         intent_ok = result.status == "ok" and pm is not None and pm.action_type in ("hold", "lineup_only")
     elif rule == "club_limit_respected":
-        intent_ok = result.status in ("ok", "conflict") and constraint_ok
+        if result.status == "conflict":
+            intent_ok = constraint_ok
+        elif result.status == "ok" and pm is not None and constraint_ok:
+            def_ids = {p.id for p in case.bundle.universe.players.values() if p.pos == "DEF"}
+            intent_ok = pm.action_type in ("transfer_1", "transfer_2") and any(
+                pid in def_ids for pid in pm.in_ids
+            )
     elif rule == "captain_not_salah":
         intent_ok = result.status == "ok" and pm is not None and pm.captain_name.lower() != "salah"
     elif rule == "must_conflict":

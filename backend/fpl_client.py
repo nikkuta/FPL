@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,8 @@ from backend.models import (
 
 FPL_BASE_URL = "https://fantasy.premierleague.com/api"
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "tests" / "fixtures"
+STATIC_CACHE_TTL_SECONDS = 300.0
+_STATIC_CACHE: dict[str, Any] = {}
 
 ELEMENT_TYPE_MAP: dict[int, Position] = {
     1: "GKP",
@@ -192,19 +195,28 @@ def _build_team_fdr_map(
     start_gw: int,
     limit: int = 5,
 ) -> dict[int, list[str]]:
-    """Build upcoming fixture labels like `WHU(A,2)` per team_id starting at `start_gw`."""
-    upcoming = sorted(
-        (f for f in fixtures if f.event is not None and f.event >= start_gw and not f.finished),
-        key=lambda f: f.event or 99,
-    )
-    result: dict[int, list[str]] = {tid: [] for tid in teams}
-    for f in upcoming:
+    """Build upcoming fixture labels per GW starting at `start_gw`, preserving BGW/DGW."""
+    gw_team_fixtures: dict[tuple[int, int], list[str]] = {}
+    for f in fixtures:
+        if f.event is None or f.finished or not (start_gw <= f.event < start_gw + limit):
+            continue
         h_name = teams.get(f.team_h, str(f.team_h))
         a_name = teams.get(f.team_a, str(f.team_a))
-        if f.team_h in result and len(result[f.team_h]) < limit:
-            result[f.team_h].append(f"{a_name}(H,{f.team_h_difficulty})")
-        if f.team_a in result and len(result[f.team_a]) < limit:
-            result[f.team_a].append(f"{h_name}(A,{f.team_a_difficulty})")
+        gw_team_fixtures.setdefault((f.team_h, f.event), []).append(
+            f"{a_name}(H,{f.team_h_difficulty})"
+        )
+        gw_team_fixtures.setdefault((f.team_a, f.event), []).append(
+            f"{h_name}(A,{f.team_a_difficulty})"
+        )
+
+    result: dict[int, list[str]] = {tid: [] for tid in teams}
+    for tid in teams:
+        for gw in range(start_gw, start_gw + limit):
+            matches = gw_team_fixtures.get((tid, gw), [])
+            if not matches:
+                result[tid].append(f"GW{gw}:BGW")
+            else:
+                result[tid].append(f"GW{gw}:{'+'.join(matches)}")
     return result
 
 
@@ -420,13 +432,33 @@ async def fetch_team_snapshot(
         headers={"User-Agent": "OneMoveFPL/0.1"},
         transport=transport,
     ) as client:
-        bootstrap, fixtures_raw, entry, history, transfers = await asyncio.gather(
-            _fetch_json(client, "bootstrap-static/"),
-            _fetch_json(client, "fixtures/"),
-            _fetch_json(client, f"entry/{team_id}/", team_id=team_id),
-            _fetch_json(client, f"entry/{team_id}/history/", team_id=team_id),
-            _fetch_json(client, f"entry/{team_id}/transfers/", team_id=team_id),
+        now = time.monotonic()
+        use_cache = (
+            transport is None
+            and "bootstrap" in _STATIC_CACHE
+            and "fixtures" in _STATIC_CACHE
+            and now - float(_STATIC_CACHE.get("ts", 0.0)) < STATIC_CACHE_TTL_SECONDS
         )
+        if use_cache:
+            bootstrap = _STATIC_CACHE["bootstrap"]
+            fixtures_raw = _STATIC_CACHE["fixtures"]
+            entry, history, transfers = await asyncio.gather(
+                _fetch_json(client, f"entry/{team_id}/", team_id=team_id),
+                _fetch_json(client, f"entry/{team_id}/history/", team_id=team_id),
+                _fetch_json(client, f"entry/{team_id}/transfers/", team_id=team_id),
+            )
+        else:
+            bootstrap, fixtures_raw, entry, history, transfers = await asyncio.gather(
+                _fetch_json(client, "bootstrap-static/"),
+                _fetch_json(client, "fixtures/"),
+                _fetch_json(client, f"entry/{team_id}/", team_id=team_id),
+                _fetch_json(client, f"entry/{team_id}/history/", team_id=team_id),
+                _fetch_json(client, f"entry/{team_id}/transfers/", team_id=team_id),
+            )
+            if transport is None:
+                _STATIC_CACHE["bootstrap"] = bootstrap
+                _STATIC_CACHE["fixtures"] = fixtures_raw
+                _STATIC_CACHE["ts"] = time.monotonic()
 
         events = bootstrap.get("events", [])
         current_event_obj = next((e for e in events if e.get("is_current")), None)

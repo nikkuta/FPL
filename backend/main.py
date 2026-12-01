@@ -86,6 +86,7 @@ class CalibrateRequest(BaseModel):
     team_id: int
     calibrated_ft: int | None = Field(default=None, ge=1, le=5)
     selling_price_overrides: dict[int, float] | None = None
+    reset: bool = False
 
 
 class AgentRunRequest(BaseModel):
@@ -139,8 +140,43 @@ def create_app(
     )
     limiter = TokenCostLimiter(max_daily_runs=daily_cap, max_per_ip_per_minute=ip_cap)
 
-    bundle_cache: dict[int, SnapshotBundle] = {}
+    CACHE_TTL_SECONDS = 900.0
+    bundle_cache: dict[int, tuple[float, SnapshotBundle]] = {}
     active_team_locks: set[int] = set()
+
+    def _get_cached_bundle(team_id: int) -> SnapshotBundle | None:
+        entry = bundle_cache.get(team_id)
+        if entry is None:
+            return None
+        ts, cached_bundle = entry
+        if time.monotonic() - ts > CACHE_TTL_SECONDS:
+            bundle_cache.pop(team_id, None)
+            return None
+        return cached_bundle
+
+    def _set_cached_bundle(team_id: int, cached_bundle: SnapshotBundle) -> None:
+        bundle_cache[team_id] = (time.monotonic(), cached_bundle)
+
+    def _build_history_items(team_id: int, limit: int = 10) -> list[dict[str, Any]]:
+        history_runs = db.list_decision_runs(team_id, limit=limit)
+        history_items: list[dict[str, Any]] = []
+        for r in history_runs:
+            rev = db.get_review(r.run_id)
+            history_items.append(
+                {
+                    "run_id": r.run_id,
+                    "gw": r.gw,
+                    "user_action": r.user_action,
+                    "created_at": r.created_at,
+                    "headline": (
+                        r.recommendation.primary_move.headline
+                        if r.recommendation and r.recommendation.primary_move
+                        else "约束冲突"
+                    ),
+                    "review": rev.model_dump() if rev else None,
+                }
+            )
+        return history_items
 
     # Expose state for test inspection if needed
     app.state.storage = db
@@ -158,6 +194,10 @@ def create_app(
             return FileResponse(FRONTEND_INDEX)
         return JSONResponse({"service": "One Move FPL API", "status": "ok"})
 
+    @app.get("/api/history/{team_id}")
+    async def api_history(team_id: int) -> dict[str, Any]:
+        return {"history": _build_history_items(team_id, limit=10)}
+
     @app.post("/api/snapshot")
     async def api_snapshot(req: SnapshotRequest) -> dict[str, Any]:
         try:
@@ -168,7 +208,7 @@ def create_app(
         cal = db.get_calibration(bundle.snapshot.team_id)
         calibrated_snap = apply_calibration(bundle.snapshot, cal)
         calibrated_bundle = SnapshotBundle(snapshot=calibrated_snap, universe=bundle.universe)
-        bundle_cache[calibrated_snap.team_id] = calibrated_bundle
+        _set_cached_bundle(calibrated_snap.team_id, calibrated_bundle)
 
         # Lazy auto-review of previous unfinished/unreviewed GWs (0 LLM Tokens)
         new_reviews = []
@@ -180,74 +220,64 @@ def create_app(
             # Auto-review failure must not block the snapshot首屏
             new_reviews = []
 
-        history_runs = db.list_decision_runs(calibrated_snap.team_id, limit=10)
-        history_items = []
-        for r in history_runs:
-            rev = db.get_review(r.run_id)
-            history_items.append(
-                {
-                    "run_id": r.run_id,
-                    "gw": r.gw,
-                    "user_action": r.user_action,
-                    "created_at": r.created_at,
-                    "headline": (
-                        r.recommendation.primary_move.headline
-                        if r.recommendation and r.recommendation.primary_move
-                        else "约束冲突"
-                    ),
-                    "review": rev.model_dump() if rev else None,
-                }
-            )
-
         return {
             "snapshot": calibrated_snap.model_dump(),
             "new_reviews": [rv.model_dump() for rv in new_reviews],
-            "history": history_items,
+            "history": _build_history_items(calibrated_snap.team_id, limit=10),
         }
 
     @app.post("/api/calibrate")
     async def api_calibrate(req: CalibrateRequest) -> dict[str, Any]:
+        cached = _get_cached_bundle(req.team_id)
+        if req.reset:
+            cal = db.save_calibration(req.team_id, reset=True)
+            bundle_cache.pop(req.team_id, None)
+            return {"calibration": cal.model_dump(), "snapshot": None}
+
+        ft_gw = cached.snapshot.gw if cached is not None else None
         cal = db.save_calibration(
             req.team_id,
             calibrated_ft=req.calibrated_ft,
+            calibrated_ft_gw=ft_gw,
             selling_price_overrides=req.selling_price_overrides,
         )
-        cached = bundle_cache.get(req.team_id)
         if cached is not None:
             updated_snap = apply_calibration(cached.snapshot, cal)
-            bundle_cache[req.team_id] = SnapshotBundle(
-                snapshot=updated_snap, universe=cached.universe
+            _set_cached_bundle(
+                req.team_id,
+                SnapshotBundle(snapshot=updated_snap, universe=cached.universe),
             )
             return {"calibration": cal.model_dump(), "snapshot": updated_snap.model_dump()}
         return {"calibration": cal.model_dump(), "snapshot": None}
 
     @app.post("/api/agent/run")
     async def api_agent_run(req: AgentRunRequest, request: Request) -> StreamingResponse:
-        # 1. Token cost rate-limit guard
-        client_ip = request.client.host if request.client else "unknown"
-        limiter.check_and_record(client_ip)
-
-        # 2. Per-team concurrency lock
+        # 1. Per-team concurrency lock
         if req.team_id in active_team_locks:
             raise HTTPException(status_code=409, detail="该球队正在推演中，请勿重复提交。")
         active_team_locks.add(req.team_id)
 
         try:
-            bundle = bundle_cache.get(req.team_id)
+            bundle = _get_cached_bundle(req.team_id)
             if bundle is None:
                 bundle = await fetch_snap(req.team_id, demo=req.demo)
             cal = db.get_calibration(req.team_id)
             calibrated_snap = apply_calibration(bundle.snapshot, cal)
             bundle = SnapshotBundle(snapshot=calibrated_snap, universe=bundle.universe)
-            bundle_cache[req.team_id] = bundle
+            _set_cached_bundle(req.team_id, bundle)
 
             prev_rec: AgentOutputPayload | None = None
             if req.previous_run_id:
                 try:
                     prev_run = db.get_decision_run(req.previous_run_id)
-                    prev_rec = prev_run.recommendation
+                    if prev_run.team_id == req.team_id:
+                        prev_rec = prev_run.recommendation
                 except StorageError:
                     prev_rec = None
+
+            # 2. Token cost rate-limit guard (recorded only after lock & snapshot succeed)
+            client_ip = request.client.host if request.client else "unknown"
+            limiter.check_and_record(client_ip)
         except FPLClientError as exc:
             active_team_locks.discard(req.team_id)
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -315,6 +345,17 @@ def create_app(
                             "reasoning_trace": [s.model_dump() for s in result.reasoning_trace],
                         },
                     )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                yield _format_sse(
+                    "error",
+                    {
+                        "status": "error",
+                        "error_message": f"推演服务发生异常：{exc}",
+                        "reasoning_trace": [],
+                    },
+                )
             finally:
                 active_team_locks.discard(req.team_id)
                 if not task.done():

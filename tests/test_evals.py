@@ -33,28 +33,6 @@ def test_mock_evals_achieve_100_percent() -> None:
 
 def test_scorer_detects_bad_case_accurately() -> None:
     cases = build_golden_cases()
-    c2 = next(c for c in cases if c.case_id == "eval_02_hold_discipline")
-
-    # Bad model: ignores hold discipline and forces a transfer without calling evaluate_hold_baseline
-    bad_json = json.dumps(
-        {
-            "status": "ok",
-            "diagnosis": ["强行换人"],
-            "primary_move": {
-                "action_type": "transfer_1",
-                "out_ids": [11],
-                "in_ids": [18],
-                "new_bank": -1.6,  # Actually would fail budget too, let's test hold violation with valid transfer:
-                "remaining_ft": 0,
-                "hit_points": 0,
-                "captain_name": "Salah",
-                "vice_captain_name": "Haaland",
-                "headline": "强行买人",
-                "reason_summary": "为了显得有用而换人",
-            },
-        },
-        ensure_ascii=False,
-    )
     # Use c1 (injury upgrade) and force it to recommend "hold" (wrong business intent!)
     c1 = next(c for c in cases if c.case_id == "eval_01_injury_upgrade")
     wrong_hold_json = json.dumps(
@@ -87,4 +65,3 @@ def test_scorer_detects_bad_case_accurately() -> None:
     assert scored.constraint_ok is True       # Hold is legal
     assert scored.tool_discipline_ok is False # Skipped evaluate_hold_baseline!
     assert scored.intent_ok is False          # Failed must_transfer!
-    assert bad_json != ""  # keep lint clean

@@ -220,6 +220,10 @@ def build_golden_cases() -> list[EvalCase]:
         for row in p["history"]["current"]:
             row["event_transfers"] = 0
         for el in p["bootstrap"]["elements"]:
+            if el["id"] == 12:
+                el["status"] = "a"
+                el["chance_of_playing_next_round"] = 100
+                el["news"] = ""
             if el["id"] == 11:
                 el["form"] = "2.2"
                 el["points_per_game"] = "2.5"

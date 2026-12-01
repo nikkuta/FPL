@@ -370,6 +370,56 @@ class FPLToolbox:
             "pain_points": pain_points,
         }
 
+    def _as_is_lineup_dict(self, exclude_player_ids: list[int] | None = None) -> dict[str, Any]:
+        excluded_set = set(exclude_player_ids or [])
+        pts_map = {
+            p.id: self.expected_pts(p.id, excluded=(p.id in excluded_set))
+            for p in self.snapshot.players
+        }
+        starters = [p for p in self.snapshot.players if p.is_starter]
+        bench = [p for p in self.snapshot.players if not p.is_starter]
+        captain = next((p for p in self.snapshot.players if p.is_captain), starters[0] if starters else None)
+        vice_captain = next(
+            (p for p in self.snapshot.players if p.is_vice_captain),
+            starters[1] if len(starters) > 1 else captain,
+        )
+        total_with_captain = round(
+            sum(pts_map[p.id] for p in starters)
+            + (pts_map[captain.id] if captain is not None and captain.is_starter else 0.0),
+            2,
+        )
+        return {
+            "ok": True,
+            "formation": (
+                f"{sum(1 for p in starters if p.pos == 'DEF')}-"
+                f"{sum(1 for p in starters if p.pos == 'MID')}-"
+                f"{sum(1 for p in starters if p.pos == 'FWD')}"
+            ),
+            "expected_pts_with_captain": total_with_captain,
+            "captain": (
+                {"id": captain.id, "name": captain.name, "expected_pts": pts_map[captain.id]}
+                if captain is not None
+                else None
+            ),
+            "vice_captain": (
+                {
+                    "id": vice_captain.id,
+                    "name": vice_captain.name,
+                    "expected_pts": pts_map[vice_captain.id],
+                }
+                if vice_captain is not None
+                else None
+            ),
+            "starters": [
+                {"id": p.id, "name": p.name, "pos": p.pos, "team": p.team, "expected_pts": pts_map[p.id]}
+                for p in starters
+            ],
+            "bench": [
+                {"id": p.id, "name": p.name, "pos": p.pos, "team": p.team, "expected_pts": pts_map[p.id]}
+                for p in bench
+            ],
+        }
+
     # ------------------------------------------------------------------
     # Tool 3: simulate_and_validate_move
     # ------------------------------------------------------------------
@@ -378,6 +428,7 @@ class FPLToolbox:
         action_type: Literal["hold", "lineup_only", "transfer_1", "transfer_2"],
         out_ids: list[int] | None = None,
         in_ids: list[int] | None = None,
+        exclude_player_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         out_list = list(out_ids or [])
         in_list = list(in_ids or [])
@@ -470,8 +521,18 @@ class FPLToolbox:
         hit_points = hit_count * 4
         remaining_ft = max(0, ft - transfers_count)
 
-        best_lineup = self.suggest_best_lineup(new_squad_ids)
-        assert best_lineup["ok"] is True
+        if action_type == "hold":
+            best_lineup = self._as_is_lineup_dict(exclude_player_ids=exclude_player_ids)
+        else:
+            best_lineup = self.suggest_best_lineup(
+                new_squad_ids,
+                exclude_player_ids=exclude_player_ids,
+            )
+            if not best_lineup.get("ok"):
+                return {
+                    "valid": False,
+                    "error": best_lineup.get("error", "校验失败：无法生成合法首发阵容。"),
+                }
 
         baseline = self.evaluate_hold_baseline()
         base_score = float(baseline["best_no_transfer_score"])
@@ -521,18 +582,34 @@ class FPLToolbox:
     # ------------------------------------------------------------------
     # Dispatcher for OpenAI Tool-Calling loop (Task 3)
     # ------------------------------------------------------------------
-    def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        if tool_name == "search_transfer_candidates":
-            return self.search_transfer_candidates(**arguments)
-        if tool_name == "get_player_detail":
-            return self.get_player_detail(**arguments)
-        if tool_name == "simulate_and_validate_move":
-            return self.simulate_and_validate_move(**arguments)
-        if tool_name == "suggest_best_lineup":
-            return self.suggest_best_lineup(**arguments)
-        if tool_name == "evaluate_hold_baseline":
-            return self.evaluate_hold_baseline()
-        return {"ok": False, "error": f"未知工具：{tool_name}"}
+    def execute(self, tool_name: str, arguments: Any) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            return {
+                "ok": False,
+                "valid": False,
+                "error": f"工具参数格式错误（{tool_name}）：arguments 必须为 JSON 对象。",
+            }
+        try:
+            if tool_name == "search_transfer_candidates":
+                return self.search_transfer_candidates(**arguments)
+            if tool_name == "get_player_detail":
+                return self.get_player_detail(**arguments)
+            if tool_name == "simulate_and_validate_move":
+                return self.simulate_and_validate_move(**arguments)
+            if tool_name == "suggest_best_lineup":
+                return self.suggest_best_lineup(**arguments)
+            if tool_name == "evaluate_hold_baseline":
+                if arguments:
+                    # Ignore harmless extra fields or reject explicitly? Better to accept empty or return clear error
+                    return self.evaluate_hold_baseline(**arguments)
+                return self.evaluate_hold_baseline()
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            return {
+                "ok": False,
+                "valid": False,
+                "error": f"工具参数错误（{tool_name}）：{exc}。请严格按工具 Schema 传入正确参数类型后重试。",
+            }
+        return {"ok": False, "valid": False, "error": f"未知工具：{tool_name}"}
 
 
 OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
@@ -583,7 +660,7 @@ OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "simulate_and_validate_move",
-            "description": "核心硬规则校验器：校验转会或不动/调阵是否满足预算、2/5/5/3配额、同队<=3人，并计算 FT、-4 罚分与纯净分差。推荐任何方案前必须调用并获得 valid=true。",
+            "description": "核心硬规则校验器：校验转会或不动/调阵是否满足预算、2/5/5/3配额、同队<=3人，并计算 FT、-4 罚分与纯净分差。若突发新闻排除了某球员，请传入 exclude_player_ids。推荐任何方案前必须调用并获得 valid=true。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -593,6 +670,12 @@ OPENAI_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     },
                     "out_ids": {"type": "array", "items": {"type": "integer"}, "default": []},
                     "in_ids": {"type": "array", "items": {"type": "integer"}, "default": []},
+                    "exclude_player_ids": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "default": [],
+                        "description": "突发新闻伤停/轮休需屏蔽的球员 ID 列表",
+                    },
                 },
                 "required": ["action_type"],
             },
