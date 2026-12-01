@@ -55,6 +55,8 @@ class PostGWReview(BaseModel):
     actual_points: int
     hold_baseline_points: int
     delta: int
+    gw_average_points: int | None = None
+    delta_vs_average: int | None = None
     bad_case_tag: str = ""
     reviewed_at: str
 
@@ -134,17 +136,28 @@ class SQLiteStorage:
                     actual_points INTEGER NOT NULL,
                     hold_baseline_points INTEGER NOT NULL,
                     delta INTEGER NOT NULL,
+                    gw_average_points INTEGER,
+                    delta_vs_average INTEGER,
                     bad_case_tag TEXT NOT NULL DEFAULT '',
                     reviewed_at TEXT NOT NULL
                 );
                 """
             )
-            cols = {
+            cal_cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(team_calibrations)").fetchall()
             }
-            if "calibrated_ft_gw" not in cols:
+            if "calibrated_ft_gw" not in cal_cols:
                 conn.execute("ALTER TABLE team_calibrations ADD COLUMN calibrated_ft_gw INTEGER")
+
+            rev_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(post_gw_reviews)").fetchall()
+            }
+            if "gw_average_points" not in rev_cols:
+                conn.execute("ALTER TABLE post_gw_reviews ADD COLUMN gw_average_points INTEGER")
+            if "delta_vs_average" not in rev_cols:
+                conn.execute("ALTER TABLE post_gw_reviews ADD COLUMN delta_vs_average INTEGER")
 
     # ------------------------------------------------------------------
     # Table 1: team_calibrations
@@ -363,13 +376,16 @@ class SQLiteStorage:
             conn.execute(
                 """
                 INSERT INTO post_gw_reviews (
-                    run_id, gw, actual_points, hold_baseline_points, delta, bad_case_tag, reviewed_at
+                    run_id, gw, actual_points, hold_baseline_points, delta,
+                    gw_average_points, delta_vs_average, bad_case_tag, reviewed_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     actual_points = excluded.actual_points,
                     hold_baseline_points = excluded.hold_baseline_points,
                     delta = excluded.delta,
+                    gw_average_points = excluded.gw_average_points,
+                    delta_vs_average = excluded.delta_vs_average,
                     bad_case_tag = excluded.bad_case_tag,
                     reviewed_at = excluded.reviewed_at
                 """,
@@ -379,6 +395,8 @@ class SQLiteStorage:
                     review.actual_points,
                     review.hold_baseline_points,
                     review.delta,
+                    review.gw_average_points,
+                    review.delta_vs_average,
                     review.bad_case_tag,
                     review.reviewed_at,
                 ),
@@ -398,6 +416,12 @@ class SQLiteStorage:
             actual_points=int(row["actual_points"]),
             hold_baseline_points=int(row["hold_baseline_points"]),
             delta=int(row["delta"]),
+            gw_average_points=(
+                int(row["gw_average_points"]) if row["gw_average_points"] is not None else None
+            ),
+            delta_vs_average=(
+                int(row["delta_vs_average"]) if row["delta_vs_average"] is not None else None
+            ),
             bad_case_tag=row["bad_case_tag"],
             reviewed_at=row["reviewed_at"],
         )
@@ -494,10 +518,11 @@ def compute_post_gw_review(
     live_elements: dict[int, tuple[int, int]],
     *,
     gw_finished: bool,
+    gw_average_points: int | None = None,
     manual_actual_points: int | None = None,
     bad_case_tag: str = "",
 ) -> PostGWReview:
-    """Compute Hold Baseline vs Actual/Adopted score for a DecisionRunRecord."""
+    """Compute Hold Baseline & Global Average vs Actual/Adopted score for a DecisionRunRecord."""
     if not gw_finished:
         raise StorageError(f"第 {run.gw} 轮比赛尚未全部结束，暂不可进行赛后复盘。", status_code=409)
 
@@ -542,15 +567,31 @@ def compute_post_gw_review(
     else:
         actual_pts = hold_pts
 
+    delta_vs_avg = (actual_pts - gw_average_points) if gw_average_points is not None else None
+
     return PostGWReview(
         run_id=run.run_id,
         gw=run.gw,
         actual_points=actual_pts,
         hold_baseline_points=hold_pts,
         delta=actual_pts - hold_pts,
+        gw_average_points=gw_average_points,
+        delta_vs_average=delta_vs_avg,
         bad_case_tag=bad_case_tag,
         reviewed_at=_now_iso(),
     )
+
+
+def unpack_live_result(
+    raw: tuple[bool, dict[int, tuple[int, int]]]
+    | tuple[bool, dict[int, tuple[int, int]], int | None],
+) -> tuple[bool, dict[int, tuple[int, int]], int | None]:
+    """Accept both legacy 2-tuple `(finished, scores)` and 3-tuple `(finished, scores, avg)`."""
+    if len(raw) == 2:
+        finished, scores = raw
+        return finished, scores, None
+    finished, scores, avg_pts = raw
+    return finished, scores, avg_pts
 
 
 async def fetch_gw_live_scores(
@@ -558,8 +599,8 @@ async def fetch_gw_live_scores(
     *,
     timeout_seconds: float = 10.0,
     transport: httpx.AsyncBaseTransport | None = None,
-) -> tuple[bool, dict[int, tuple[int, int]]]:
-    """Fetch `(gw_finished, {player_id: (total_points, minutes)})` from FPL API."""
+) -> tuple[bool, dict[int, tuple[int, int]], int | None]:
+    """Fetch `(gw_finished, {player_id: (total_points, minutes)}, gw_average_points)` from FPL API."""
     async with httpx.AsyncClient(
         timeout=timeout_seconds,
         headers={"User-Agent": "OneMoveFPL/0.1"},
@@ -580,6 +621,12 @@ async def fetch_gw_live_scores(
 
     ev = next((e for e in boot_data.get("events", []) if int(e.get("id", 0)) == gw), None)
     gw_finished = bool(ev.get("finished", False)) if ev else False
+    raw_avg = ev.get("average_entry_score") if ev else None
+    gw_average_points: int | None = None
+    if raw_avg is not None:
+        parsed_avg = int(raw_avg)
+        if parsed_avg > 0:
+            gw_average_points = parsed_avg
 
     scores: dict[int, tuple[int, int]] = {}
     for el in live_data.get("elements", []):
@@ -587,10 +634,16 @@ async def fetch_gw_live_scores(
         stats = el.get("stats", {})
         scores[pid] = (int(stats.get("total_points", 0)), int(stats.get("minutes", 0)))
 
-    return gw_finished, scores
+    return gw_finished, scores, gw_average_points
 
 
-LiveFetcher = Callable[[int], Awaitable[tuple[bool, dict[int, tuple[int, int]]]]]
+LiveFetcher = Callable[
+    [int],
+    Awaitable[
+        tuple[bool, dict[int, tuple[int, int]]]
+        | tuple[bool, dict[int, tuple[int, int]], int | None]
+    ],
+]
 
 
 async def auto_review_pending_runs(
@@ -607,15 +660,20 @@ async def auto_review_pending_runs(
 
     fetcher = live_fetcher or fetch_gw_live_scores
     reviews: list[PostGWReview] = []
-    gw_cache: dict[int, tuple[bool, dict[int, tuple[int, int]]]] = {}
+    gw_cache: dict[int, tuple[bool, dict[int, tuple[int, int]], int | None]] = {}
 
     for run in pending:
         if run.gw not in gw_cache:
-            gw_cache[run.gw] = await fetcher(run.gw)
-        finished, live_elements = gw_cache[run.gw]
+            gw_cache[run.gw] = unpack_live_result(await fetcher(run.gw))
+        finished, live_elements, gw_avg = gw_cache[run.gw]
         if not finished:
             continue
-        review = compute_post_gw_review(run, live_elements, gw_finished=True)
+        review = compute_post_gw_review(
+            run,
+            live_elements,
+            gw_finished=True,
+            gw_average_points=gw_avg,
+        )
         storage.save_review(review)
         reviews.append(review)
 

@@ -61,7 +61,8 @@ flowchart TD
 | 字段 | 中文含义 | 说明 |
 | :--- | :--- | :--- |
 | `team_id`（球队编号） | FPL 球队 ID（主键） | 不同球队互相独立 |
-| `calibrated_ft`（校准后 FT） | 手动修改的免费转会名额（可空） | 不为空时覆盖推算值并标 `ft_is_calibrated=True`（已校准） |
+| `calibrated_ft`（校准后 FT） | 手动修改的免费转会名额（可空） | 不为空且匹配当前 `gw` 时覆盖推算值并标 `ft_is_calibrated=True` |
+| `calibrated_ft_gw`（FT 校准轮次） | 该 FT 校准对应的轮次（可空） | 跨 GW 自动失效，防止上周手动 FT 污染下一轮 |
 | `selling_price_overrides`（卖出价覆盖字典） | JSON：`{球员ID: 校准后卖出价}` | 覆盖 `price_is_estimated=True` 的估算价，改为 `False`（精确） |
 | `updated_at`（更新时间） | ISO 时间戳 | 记录最后校准时间 |
 
@@ -86,8 +87,10 @@ flowchart TD
 | `run_id`（运行编号） | 关联 `decision_runs.run_id`（主键） | 一条决策对应一条复盘 |
 | `gw`（复盘轮次） | 比赛轮次 | — |
 | `actual_points`（采纳/实际得分） | 采纳推荐方案（或手动录入）扣除 `-4` 罚分后的净得分 | — |
-| `hold_baseline_points`（不动对照得分） | 如果本周完全不动（原 11 人首发+原队长）的真实得分 | — |
-| `delta`（盈亏差） | `actual_points - hold_baseline_points` | 正数代表比不动多赚，负数代表亏了 |
+| `hold_baseline_points`（不动对照得分） | 如果本周完全不动（原 11 人首发+原队长）的真实得分 | 反事实因果对照基准 |
+| `delta`（相对不动盈亏差） | `actual_points - hold_baseline_points` | 正数代表比不动多赚，负数代表亏了 |
+| `gw_average_points`（本轮全服均分，可空） | 官方 `bootstrap-static` 中 `events[].average_entry_score` | 大盘对照基准；官方缺失或旧库历史记录为 `NULL` |
+| `delta_vs_average`（相对全服均分差值，可空） | `actual_points - gw_average_points` | 正数代表跑赢全服大盘；当 `gw_average_points` 为空时为 `NULL` |
 | `bad_case_tag`（人工复盘标签） | 如 `"正常命中"` / `"伤病误判"` / `"队长选错"` / `"成功避坑"` | 支持用户后续补充修改 |
 | `reviewed_at`（复盘时间） | ISO 时间戳 | — |
 
@@ -96,13 +99,15 @@ flowchart TD
 ## 3. 赛后真实计分规则（PM 重点评审）
 
 当用户点击“赛后复盘”时，确定性程序按以下规则算分：
-1. **完赛前置检查**：检查官方 `bootstrap-static` 中对应 `gw` 的 `finished` 字段（本轮是否已全部结束）。若 `finished == False`（比赛未结束），**禁止复盘**并提示：`第 {gw} 轮比赛尚未全部结束，暂不可进行赛后复盘。`
+1. **完赛前置检查与大盘均分提取**：检查官方 `bootstrap-static` 中对应 `gw` 的 `finished` 字段（本轮是否已全部结束）。若 `finished == False`（比赛未结束），**禁止复盘**并提示：`第 {gw} 轮比赛尚未全部结束，暂不可进行赛后复盘。` 同时顺手读取同一对象里的 `average_entry_score` 作为 `gw_average_points`（零额外请求）。
 2. **拉取官方单轮实时得分**：调用 `GET /api/event/{gw}/live/` 拿到所有球员该轮的真实 `total_points`（总得分）与 `minutes`（出场分钟）。
 3. **还原首发、替补与队长顶替（简化确定性计分）**：
    * 若某首发球员 `minutes == 0`（0 分钟未出场），按替补顺位（门将替补仅替门将，外场替补按 1→2→3 顺位且保持阵型合法 `≥3 后卫、≥1 前锋`）自动替补上场；
    * 若正队长 `minutes == 0`，则副队长自动顶替享受得分 `× 2`；
    * 若用户选 `adopted_move`（已采纳推荐操作），最终 `actual_points = 推荐新阵真实得分 - hit_points`（扣除该方案的 `-4` 罚分）；若用户手动传入自定义 `manual_actual_points`（官网实际得分），则优先采用手动值。
-4. **对比基准**：`delta = actual_points - hold_baseline_points`（盈亏差）。
+4. **双对照基准计算**：
+   * **相对本周不动（因果增量）**：`delta = actual_points - hold_baseline_points`；
+   * **相对全服均分（跑赢大盘）**：若 `gw_average_points` 有效，则计算 `delta_vs_average = actual_points - gw_average_points`，否则置为 `None`。
 
 ---
 
@@ -114,6 +119,7 @@ flowchart TD
 | **查询不存在的 `run_id`** | 抛出明确错误：`未找到对应的决策记录（run_id={id}）。` |
 | **目标轮次尚未完赛（`finished=False`）** | 中止复盘，返回清晰中文提示，不写入半成品复盘数据。 |
 | **官网 `live` 接口超时或不可用** | 明确报错提示重试，不瞎编得分。 |
+| **官方 `average_entry_score` 缺失或旧库无此列** | 初始化数据库时自动 `ALTER TABLE` 兼容迁移；缺失时安全存 `NULL`，前端优雅隐藏大盘对比。 |
 
 ---
 
@@ -123,10 +129,11 @@ flowchart TD
 1. **正常 Case**：
    * 保存并读取球队校准值（卖出价与 FT），且能正确应用到 `TeamSnapshot`；
    * 保存 `decision_runs`，更新 `user_action`（如从 `pending` 改为 `adopted_move`），并能按 `team_id` 列出历史记录；
-   * 赛后复盘：传入已完赛的 `live` 数据，准确算出 `actual_points`（已扣 `hit_points`）、`hold_baseline_points` 与 `delta`（含替补自动上场与副队长顶替 ×2）。
+   * 赛后复盘：传入已完赛的 `live` 数据与 `gw_average_points`，准确算出 `actual_points`（已扣 `hit_points`）、`hold_baseline_points`、`delta`、`gw_average_points` 与 `delta_vs_average`（含替补自动上场与副队长顶替 ×2）。
 2. **边界 Case**：
    * 重复保存同一 `run_id` 幂等不报错且保留最新状态；
    * 用户选择 `adopted_hold`（决定不动）时，`actual_points == hold_baseline_points`，`delta == 0`；
+   * 当 `gw_average_points` 为 `None` 或读取旧表结构迁移的 SQLite 数据库时，可正常读写不报错且 `delta_vs_average` 为 `None`；
    * 更新人工 `bad_case_tag`（复盘标签）可正常落盘。
 3. **失败 Case**：
    * 轮次 `finished=False`（未完赛）调用复盘 → 明确报错拦截；

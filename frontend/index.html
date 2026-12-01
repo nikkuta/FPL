@@ -1194,8 +1194,11 @@
         if (data.new_reviews && data.new_reviews.length > 0) {
           const rv = data.new_reviews[0];
           const sign = rv.delta >= 0 ? '+' : '';
+          const avgPart = (rv.gw_average_points != null && rv.delta_vs_average != null)
+            ? ` ｜ 全服均分 ${rv.gw_average_points} 分（${rv.delta_vs_average >= 0 ? '+' : ''}${rv.delta_vs_average} 分）`
+            : '';
           document.getElementById('reviewBannerText').textContent =
-            `📊 上轮 GW${rv.gw} 自动复盘完成：实际 ${rv.actual_points} 分 vs 不动基线 ${rv.hold_baseline_points} 分（净盈亏 ${sign}${rv.delta} 分）`;
+            `📊 上轮 GW${rv.gw} 自动复盘完成：实际 ${rv.actual_points} 分 ｜ 不动基线 ${rv.hold_baseline_points} 分（${sign}${rv.delta} 分）${avgPart}`;
           document.getElementById('reviewBanner').classList.remove('hidden');
         } else {
           document.getElementById('reviewBanner').classList.add('hidden');
@@ -1728,7 +1731,7 @@
               <strong>GW${item.gw}</strong>
               <span>${escapeHtml(item.headline)}</span>
               <span class="badge">${escapeHtml(USER_ACTION_LABELS[item.user_action] || item.user_action)}</span>
-              ${rev ? `<span class="badge ok">实际 ${rev.actual_points}分 vs 不动 ${rev.hold_baseline_points}分（${rev.delta >= 0 ? '+' : ''}${rev.delta}）</span>` : ''}
+              ${rev ? `<span class="badge ok">实际 ${rev.actual_points}分 ｜ 不动 ${rev.hold_baseline_points}分（${rev.delta >= 0 ? '+' : ''}${rev.delta}）${(rev.gw_average_points != null && rev.delta_vs_average != null) ? ` ｜ 全服均分 ${rev.gw_average_points}分（${rev.delta_vs_average >= 0 ? '+' : ''}${rev.delta_vs_average}）` : ''}</span>` : ''}
             </div>
             <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
               <input id="pts-${item.run_id}" type="number" placeholder="手动实际分" value="${rev ? rev.actual_points : ''}" style="width:96px;" />

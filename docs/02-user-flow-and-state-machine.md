@@ -1,7 +1,7 @@
 # One Move — 核心用户流程与状态机（Phase 0.2 · v0.2）
 
-> **状态**：已按反馈简化，待用户核对确认
-> **前置基线**：[01-product-one-pager.md](file:///home/antigravity/nikkuta/FPL/docs/01-product-one-pager.md)（v0.3）
+> **状态**：已确认（Phase 0.2 基线，已在 Phase 1.1 落地实现）
+> **前置基线**：[01-product-one-pager.md](01-product-one-pager.md)（v0.3）
 
 ---
 

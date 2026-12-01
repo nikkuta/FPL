@@ -1,7 +1,7 @@
 # 项目进度与决策记录（Progress & Decisions）
 
-> **当前阶段**：**Phase 1.1 + Phase 1.2（第一阶段闭环与离线评测基线）** 已全部完成，准备进入 **Phase 2（路线 A：在线前向评测闭环）**  
-> **当前任务**：8 道黄金考卷与 3 层自动评分器已就绪（50/50 单测通过，`deepseek-flash` 实网离线评测 4 项指标均达 100%）；待完成本地浏览器端到端验收并开启真实 GW 前向跟踪
+> **当前阶段**：**Phase 1.1 + Phase 1.2 + 红队审计修复（`acda69c`）+ PM 文档沉淀** 已全部完成，准备进入 **Phase 2（路线 A：在线前向评测闭环）**  
+> **当前任务**：8 道黄金考卷与 3 层自动评分器已就绪（Run 4 `deepseek-flash` 实网 4 项指标 100%；`acda69c` 已完成 P0/P1/P2 红队修复并收紧评分器水分）；待本地用真实 Key 重跑收紧后的实网复验（Avg@3）并开启真实 GW 前向跟踪
 
 ---
 
@@ -19,9 +19,10 @@
   - [x] **Task 4：SQLite 持久化与赛后复盘计分**（`docs/specs/04-storage-and-review-prd.md`、`backend/storage.py`、`tests/test_storage.py`）
   - [x] **Task 5：FastAPI 接口层与 SSE 流式编排**（`docs/specs/05-fastapi-and-sse-prd.md`、`backend/main.py`、`tests/test_api.py`）
   - [x] **Task 6：轻量单页工作台前端与端到端联调**（`docs/specs/06-frontend-workbench-prd.md`、`frontend/index.html`）
-- [x] **Phase 1.2 第一阶段验收用例与离线评测基线**：已完成（`docs/specs/07-offline-evals-prd.md`、`docs/specs/07-eval-datasets-detail.md`、`evals/cases.py`、`evals/run_evals.py`、`tests/test_evals.py`，`deepseek-flash` 实网 4 项指标 100%）
+- [x] **Phase 1.2 第一阶段验收用例与离线评测基线**：已完成（`docs/specs/07-offline-evals-prd.md`、`docs/specs/07-eval-datasets-detail.md`、`evals/cases.py`、`evals/run_evals.py`、`tests/test_evals.py`，4 轮实网 DeepSeek 调优记录见 `7f1f6e6`）
+- [x] **Phase 1.3 红队审计修复与 PM 复盘沉淀**：已完成（`acda69c` 修复 P0 护栏/新闻透传/复盘隔离、P1 跨 GW 校准/评分器收紧、P2 静态缓存；新增 `README.md` 与 `docs/pm-retrospective.md` 并统一存量文档口径）
 - [ ] **Phase 2（路线 A）：在线前向评测闭环与真实赛果校准**
-  - [ ] 本地启动后端 + 浏览器端到端验收（真实 `Team ID` + 真实 `DEEPSEEK_API_KEY`）
+  - [ ] 本地启动后端 + 浏览器端到端验收（真实 `Team ID` + 真实 `DEEPSEEK_API_KEY`），并重跑收紧评分器后的实网 `evals`（Avg@3）
   - [ ] 连续 2～3 个真实 GW 前向跟踪：赛前建议 → HITL 采纳记录 → 赛后 `/review` 实际得分 vs. Hold Baseline
   - [ ] 收集真实 Bad Case 并反哺扩充离线黄金评测集（8 题 → 20+ 题）及多模型横向对比
 

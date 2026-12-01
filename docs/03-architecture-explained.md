@@ -105,8 +105,7 @@ flowchart TB
 
 真实工程里的流程更干净，分两步：
 1. **第 1 步（一步直接交结构化表格）**：
-   - 现在的 DeepSeek 等大模型 API 原生支持 **Structured Outputs / JSON Mode**。我们在发请求时就把固定表格模板（JSON Schema）一起发过去。
-   - 所以 DeepSeek 交卷出来的**第一手结果就已经是一个干净的 JSON 对象**，里面同时包含：
+   - 在原生 Tool-Calling 循环中，为避免部分 OpenAI 兼容端点同时开启 `tools` 与 `response_format` 的兼容性限制，我们通过 **System Prompt 强约束 JSON 结构 + Markdown 围栏剥离 + Pydantic 校验**，让 DeepSeek 一步直接交出干净的 JSON 对象，里面同时包含：
      - **结构化数字字段**：如 `action_type: "transfer_1"`, `out_id: 102`, `in_id: 19`, `cost: 10.2`, `remaining_ft: 0`, `hit_points: 0`；
      - **给人看的文本字段**：如 `reason_summary: "建议用 £10.2m 买进萨卡替代伤员，本次免费不扣分。"`
 2. **第 2 步（100% 由确定性 Python 代码核对，绝不用 AI 核对 AI）**：

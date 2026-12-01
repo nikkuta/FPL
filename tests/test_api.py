@@ -48,7 +48,7 @@ def _make_test_app(
     async def fake_live_fetcher(gw: int):
         live = {pid: (2, 90) for pid in bundle.universe.players}
         live[16] = (15, 90)  # Palmer scores 15
-        return gw_finished, live
+        return gw_finished, live, 50
 
     responses = llm_responses or [
         LLMResponse(
@@ -146,6 +146,8 @@ def test_full_api_flow_snapshot_calibrate_sse_confirm_review(tmp_path: Path) -> 
     assert rev_resp.status_code == 200
     review = rev_resp.json()["review"]
     assert review["actual_points"] > review["hold_baseline_points"]
+    assert review["gw_average_points"] == 50
+    assert review["delta_vs_average"] == review["actual_points"] - 50
     assert review["bad_case_tag"] == "正常命中"
 
 

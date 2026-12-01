@@ -35,11 +35,12 @@ flowchart TD
 
 ---
 
-## 2. 6 个核心接口契约（面向 PM 的接口字典）
+## 2. 核心接口契约（面向 PM 的接口字典）
 
-### 接口 1：`GET /`（托管前端单页） & `GET /health`（健康检查）
+### 接口 1：`GET /`（托管前端单页） & `GET /health`（健康检查） & `GET /api/history/{team_id}`（历史记录查询）
 * `GET /`：若 `frontend/index.html` 存在则返回该网页；否则返回基础服务状态提示。
 * `GET /health`：返回 `{"status": "ok"}`，用于本地/部署探活。
+* `GET /api/history/{team_id}`：返回该球队最近 10 条历史决策与复盘摘要（0 Token，用于前端局部刷新历史列表）。
 
 ### 接口 2：`POST /api/snapshot`（秒级载入球队快照 + 按需自动复盘）
 * **入参**：`team_id_or_url`（纯数字 ID 或官网链接）、`demo`（是否加载演示样例，默认 `false`）。
@@ -51,19 +52,19 @@ flowchart TD
 * **返回**：`snapshot`（15 人档案）、`new_reviews`（本次自动补算出的新复盘）、`history`（历史记录列表）。
 * **异常**：ID 非法（400）、球队不存在（404）、官网超时/503（503，直接报错**不切换样例**）。
 
-### 接口 3：`POST /api/calibrate`（保存手动校准的卖出价 / FT）
-* **入参**：`team_id`（球队编号）、`calibrated_ft`（可选，1~5）、`selling_price_overrides`（可选，`{球员ID: 价格}`）。
-* **确定性动作**：写入 SQLite 校准表，并返回更新后的最新 `TeamSnapshot`（15 人档案）。
+### 接口 3：`POST /api/calibrate`（保存/重置手动校准的卖出价 / FT）
+* **入参**：`team_id`（球队编号）、`calibrated_ft`（可选，1~5）、`selling_price_overrides`（可选，`{球员ID: 价格}`）、`reset`（可选，重置清空该队校准）。
+* **确定性动作**：写入 SQLite 校准表（FT 校准自动绑定当前 `gw` 防止跨轮污染），并返回更新后的最新 `TeamSnapshot`（15 人档案）。
 
 ### 接口 4：`POST /api/agent/run`（SSE 流式运行 Agent 推演）
 * **入参**：`team_id`（球队编号）、`demo`（是否演示模式）、`user_constraints`（可选追问约束）、`pasted_news`（可选粘贴新闻）、`previous_run_id`（可选，追问重算时传入上一版运行编号）。
 * **确定性动作**：
-  1. **Token 成本限流锁（防刷费用护栏，0 依赖内存计数）**：
+  1. **并发防重锁（前置）**：若该 `team_id` 正在推演中，直接返回 `409 Conflict`（`"该球队正在推演中，请勿重复提交。"`）；
+  2. **获取快照与历史上下文**：获取缓存（或现拉）`SnapshotBundle` 并应用最新校准值；
+  3. **Token 成本限流锁（锁与快照均通过后才记账，避免失败请求白扣额度）**：
      * **全站每日总上限**：默认 `MAX_DAILY_AGENT_RUNS = 50`（可通过环境变量调整），超限返回 `429 Too Many Requests`（`"今日 AI 推演演示额度已用完，请明天再试。"`）；
      * **单 IP 冷却频控**：默认 `MAX_RUNS_PER_IP_PER_MINUTE = 5`（可通过环境变量调整），同一访问者 1 分钟内超限返回 `429`（`"操作过于频繁，请 1 分钟后再试。"`）；
      * *注*：`/api/snapshot`（查快照）与 `/api/review`（赛后复盘）全程 **0 Token**，不受此限流影响。
-  2. **并发防重锁**：若该 `team_id` 正在推演中，直接返回 `409 Conflict`（`"该球队正在推演中，请勿重复提交。"`）；
-  3. 获取缓存（或现拉）`SnapshotBundle` 并应用最新校准值；
   4. 以 `text/event-stream`（SSE 流式格式）实时推送每一步事件：
      * `event: step`（思考中 / 调用工具 / 工具返回 / 护栏打回重做）
      * `event: final`（推演完成：若 `status="ok"` 或 `"conflict"`，自动生成 `run_id` 写入 SQLite `decision_runs` 后随事件返回）

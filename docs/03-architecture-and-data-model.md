@@ -1,7 +1,7 @@
 # One Move — 系统架构、边界与关键数据对象（Phase 0.3）
 
-> **状态**：已起草，待用户核对确认
-> **前置基线**：[01-product-one-pager.md](file:///home/antigravity/nikkuta/FPL/docs/01-product-one-pager.md)（v0.3）、[02-user-flow-and-state-machine.md](file:///home/antigravity/nikkuta/FPL/docs/02-user-flow-and-state-machine.md)（v0.2）
+> **状态**：已确认（Phase 0.3 基线，已在 Phase 1.1 / 1.2 落地实现）
+> **前置基线**：[01-product-one-pager.md](01-product-one-pager.md)（v0.3）、[02-user-flow-and-state-machine.md](02-user-flow-and-state-machine.md)（v0.2）
 
 ---
 
@@ -99,7 +99,7 @@ Agent 大脑通过调用以下 5 个工具完成“自主体检 → 找候选 �
 
 ---
 
-## 7. 规划目录结构（Phase 1 预览，暂未生成代码）
+## 7. 项目目录结构（Phase 1 已落地）
 
 ```text
 FPL/

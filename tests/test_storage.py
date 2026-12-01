@@ -96,7 +96,7 @@ def test_save_decision_run_update_action_and_post_gw_review_with_subs(tmp_path: 
     live[6] = (6, 90)   # Aina on bench
     live[16] = (15, 90) # Palmer bought in!
 
-    review = compute_post_gw_review(rec, live, gw_finished=True)
+    review = compute_post_gw_review(rec, live, gw_finished=True, gw_average_points=51)
     db.save_review(review)
 
     loaded = db.get_review("run-1")
@@ -104,6 +104,8 @@ def test_save_decision_run_update_action_and_post_gw_review_with_subs(tmp_path: 
     # Palmer(15) makes adopted_move score > hold_baseline_points
     assert loaded.actual_points > loaded.hold_baseline_points
     assert loaded.delta == loaded.actual_points - loaded.hold_baseline_points
+    assert loaded.gw_average_points == 51
+    assert loaded.delta_vs_average == loaded.actual_points - 51
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +151,8 @@ def test_idempotent_save_and_adopted_hold_and_hit_deduction(tmp_path: Path) -> N
     assert rev_hit.hold_baseline_points == 24
     assert rev_hit.actual_points == 20
     assert rev_hit.delta == -4
+    assert rev_hit.gw_average_points is None
+    assert rev_hit.delta_vs_average is None
 
     # If user chose adopted_hold -> delta == 0
     run_hold = db.update_user_action("run-dup", "adopted_hold")
@@ -166,18 +170,73 @@ def test_lazy_auto_review_skips_unfinished_and_caps_at_2(tmp_path: Path) -> None
     snap_gw3 = bundle.snapshot.model_copy(update={"gw": 3})
     db.save_decision_run("r-gw3", snap_gw3, res, user_action="adopted_move")
 
-    # GW12 is finished, GW3 is NOT finished
+    # GW12 is finished (with average 52), GW3 is NOT finished
     async def fake_live(gw: int):
         live = {pid: (2, 90) for pid in bundle.universe.players}
-        return (gw == 12), live
+        return (gw == 12), live, (52 if gw == 12 else None)
 
     created = asyncio.run(
         auto_review_pending_runs(db, bundle.snapshot.team_id, live_fetcher=fake_live, limit=2)
     )
     assert len(created) == 1
     assert created[0].run_id == "r-gw2"
-    assert db.get_review("r-gw2") is not None
+    saved = db.get_review("r-gw2")
+    assert saved is not None
+    assert saved.gw_average_points == 52
+    assert saved.delta_vs_average == saved.actual_points - 52
     assert db.get_review("r-gw3") is None
+
+
+def test_fetch_gw_live_scores_extracts_average_and_migrates_legacy_db(tmp_path: Path) -> None:
+    import sqlite3
+    import httpx
+    from backend.storage import fetch_gw_live_scores
+
+    # 1. Verify fetch_gw_live_scores parses average_entry_score from bootstrap-static
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "bootstrap-static" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"events": [{"id": 12, "finished": True, "average_entry_score": 54}]},
+            )
+        return httpx.Response(
+            200,
+            json={"elements": [{"id": 16, "stats": {"total_points": 15, "minutes": 90}}]},
+        )
+
+    finished, scores, avg_pts = asyncio.run(
+        fetch_gw_live_scores(12, transport=httpx.MockTransport(handler))
+    )
+    assert finished is True
+    assert scores[16] == (15, 90)
+    assert avg_pts == 54
+
+    # 2. Verify legacy SQLite table without average columns auto-migrates cleanly
+    legacy_db_path = tmp_path / "legacy.db"
+    with sqlite3.connect(legacy_db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE post_gw_reviews (
+                run_id TEXT PRIMARY KEY,
+                gw INTEGER NOT NULL,
+                actual_points INTEGER NOT NULL,
+                hold_baseline_points INTEGER NOT NULL,
+                delta INTEGER NOT NULL,
+                bad_case_tag TEXT NOT NULL DEFAULT '',
+                reviewed_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO post_gw_reviews VALUES ('old-1', 11, 60, 50, 10, '', '2026-01-01T00:00:00Z')"
+        )
+
+    migrated = SQLiteStorage(legacy_db_path)
+    old_rev = migrated.get_review("old-1")
+    assert old_rev is not None
+    assert old_rev.actual_points == 60
+    assert old_rev.gw_average_points is None
+    assert old_rev.delta_vs_average is None
 
 
 # ---------------------------------------------------------------------------

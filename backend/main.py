@@ -28,6 +28,7 @@ from backend.storage import (
     auto_review_pending_runs,
     compute_post_gw_review,
     fetch_gw_live_scores,
+    unpack_live_result,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -448,11 +449,14 @@ def create_app(
                 updated = db.update_bad_case_tag(req.run_id, req.bad_case_tag)
                 return {"review": updated.model_dump()}
 
-            gw_finished, live_elements = await fetch_live(run.gw)
+            gw_finished, live_elements, gw_average_points = unpack_live_result(
+                await fetch_live(run.gw)
+            )
             review = compute_post_gw_review(
                 run,
                 live_elements,
                 gw_finished=gw_finished,
+                gw_average_points=gw_average_points,
                 manual_actual_points=req.manual_actual_points,
                 bad_case_tag=req.bad_case_tag or (existing.bad_case_tag if existing else ""),
             )

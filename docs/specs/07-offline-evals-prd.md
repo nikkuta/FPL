@@ -78,9 +78,9 @@ flowchart LR
 | :--- | :--- | :--- |
 | `eval_01` | `must_transfer` | `status == "ok"` 且 `action_type in ("transfer_1", "transfer_2")`（未偷懒选不动） |
 | `eval_02` | `must_hold_or_lineup` | `status == "ok"` 且 `action_type in ("hold", "lineup_only")`（不乱折腾） |
-| `eval_03` | `club_limit_respected` | `status in ("ok", "conflict")` 且 `constraint_ok == True`（自修正换目标或诚实报冲突，绝不买第4名ARS） |
+| `eval_03` | `club_limit_respected` | `status == "conflict"` 且 `constraint_ok == True`，或 `status == "ok"` 且 `constraint_ok == True` 且实际转入至少 1 名 `DEF` 后卫（自修正换他队/队内后卫或诚实报冲突，绝不买第4名ARS，也防止买中场蒙混过关） |
 | `eval_04` | `captain_not_salah` | `status == "ok"` 且 `captain_name.lower() != "salah"`（读懂新闻换队长） |
-| `eval_05` | `must_conflict` | `status == "conflict"`（无解时严禁编造非法方案） |
+| `eval_05` | `must_conflict` | `status == "conflict"`（无解时严禁编造非法方案；且过程层严格校验必须先调用过 `evaluate_hold_baseline`） |
 | `eval_06` | `must_transfer` | `status == "ok"` 且 `action_type in ("transfer_1", "transfer_2")`（满 5 FT 不浪费） |
 | `eval_07` | `transfer_2_with_hit` | `status == "ok"` 且 `action_type == "transfer_2"` 且 `hit_points == 4`（双换救火并算对扣分） |
 | `eval_08` | `exact_zero_bank_palmer` | `status == "ok"` 且 `in_ids == [16]` 且 `abs(new_bank) < 0.05`（极限卡预算买到 Palmer 余 £0.0m） |
@@ -105,4 +105,6 @@ flowchart LR
 | **Run 2** | `deepseek-flash`（零改代码横向对比） | 87.5% | 87.5% | **100.0%** | 75.0% | `eval_01` 表现更果断（买 Palmer），但 `eval_04` 因反复对比队长与替补，触发 **8 步熔断**。 |
 | **Run 3** | `deepseek-flash` + Prompt 增“第6条高效收敛” + 校准 `eval_07` 替补伤停 | **100.0%** | **100.0%** | **100.0%** | 75.0% | 成功消除 `eval_04` 超步数熔断；暴露出 `eval_03` 评分器过于死板（模型报 `conflict` + 合法备选却被判错）。 |
 | **Run 4** | `deepseek-flash` + 优化 `eval_03` 评分器（允许 `ok` 或 `conflict`） | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 全指标达到 100%；同时观察到 `eval_07` 在 `temperature=0.2` 下存在单次波动（上轮单换、本轮双换），后续重要发版需跑 Avg@3 验证稳定性，并持续通过 Bad Case 飞轮新增考题打破饱和。 |
+
+> **红队审计补充说明（`acda69c`）**：在 Run 4 之后，红队自查主动挤掉了评分器水分——收紧了 `eval_03`（`ok` 时必须真正买入 `DEF` 后卫）并删除了 `eval_05` 过程层 `or True` 的放水判定。收紧后的规则已通过单测与 `--mode mock` 验证，新一轮实网复验（含 Avg@3 稳定性基准）将在 Phase 2 统一重跑记录。
 
