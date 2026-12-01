@@ -753,12 +753,88 @@
       border-radius: var(--radius-md);
       background: rgba(22, 33, 51, 0.35);
     }
+
+    /* Centered Onboarding Landing Gate */
+    .landing-gate {
+      min-height: calc(100vh - 130px);
+      display: grid;
+      place-items: center;
+      padding: 24px 12px;
+    }
+    .landing-card {
+      width: 100%;
+      max-width: 540px;
+      background: linear-gradient(180deg, rgba(16, 185, 129, 0.08) 0%, var(--surface) 48%);
+      border: 1px solid var(--border-strong);
+      border-radius: 22px;
+      padding: 36px 32px 30px;
+      text-align: center;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+    }
+    .landing-logo {
+      width: 56px;
+      height: 56px;
+      margin: 0 auto 16px;
+      border-radius: 16px;
+      background: linear-gradient(135deg, #10b981, #0ea5e9);
+      display: grid;
+      place-items: center;
+      font-size: 22px;
+      font-weight: 850;
+      color: #04130d;
+      box-shadow: 0 10px 28px rgba(16, 185, 129, 0.35);
+    }
+    .landing-title {
+      font-size: 24px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      margin-bottom: 8px;
+    }
+    .landing-sub {
+      font-size: 14px;
+      color: var(--muted);
+      margin-bottom: 24px;
+    }
+    .landing-form {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .landing-form input {
+      width: 100%;
+      padding: 13px 16px;
+      font-size: 15px;
+      text-align: center;
+      border-radius: 12px;
+      background: var(--bg);
+      border: 1px solid rgba(16, 185, 129, 0.4);
+    }
+    .landing-form button {
+      width: 100%;
+      padding: 13px 18px;
+      font-size: 15px;
+      font-weight: 750;
+      border-radius: 12px;
+    }
+    .landing-hint {
+      margin-top: 14px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.55;
+    }
+    .recent-box {
+      margin-top: 14px;
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="topbar">
-      <div class="brand">
+      <div class="brand" style="cursor:pointer;" onclick="if (!state.teamId) return; document.getElementById('teamInput').focus();">
         <div class="brand-mark">1M</div>
         <div>
           <div class="brand-title">One Move</div>
@@ -766,12 +842,12 @@
         </div>
       </div>
 
-      <div class="entry-controls">
-        <input id="teamInput" type="text" placeholder="输入或粘贴 Team ID / 官网球队链接" />
+      <div id="topbarEntry" class="entry-controls hidden">
+        <input id="teamInput" type="text" placeholder="切换 Team ID / 官网链接" />
         <button id="loadBtn" class="primary" onclick="loadTeam()">载入球队</button>
       </div>
 
-      <div class="nav-tabs">
+      <div id="topbarTabs" class="nav-tabs hidden">
         <button id="tabDecisionBtn" class="active" onclick="switchTab('decision')">本周决策台</button>
         <button id="tabHistoryBtn" onclick="switchTab('history')">历史与赛后复盘</button>
       </div>
@@ -785,8 +861,26 @@
       <button class="ghost" onclick="document.getElementById('reviewBanner').classList.add('hidden')">关闭</button>
     </div>
 
-    <!-- Main Workbench View -->
-    <div id="viewDecision" class="workbench-grid">
+    <!-- Onboarding Landing Gate (Shown before a team is loaded) -->
+    <div id="landingGate" class="landing-gate">
+      <div class="landing-card">
+        <div class="landing-logo">1M</div>
+        <div class="landing-title">载入你的 FPL 球队</div>
+        <div class="landing-sub">每周只做最关键的一步决策 · “不动”与转会平等比较 · 规则 100% 校验</div>
+        <div class="landing-form">
+          <input id="landingInput" type="text" placeholder="输入 Team ID 或粘贴 FPL 官网球队链接" />
+          <button id="landingLoadBtn" class="primary" onclick="loadFromLanding()">进入决策台 ➔</button>
+        </div>
+        <div id="landingErrorBox" class="alert-box alert-error hidden" style="margin-top:12px; text-align:left;"></div>
+        <div id="recentTeamsBox" class="recent-box hidden"></div>
+        <div class="landing-hint">
+          怎么找 Team ID？打开 FPL 官网 <strong>Points</strong> 页面，浏览器地址栏 <code>/entry/</code> 后面的数字就是你的 ID（可直接粘贴完整链接）。
+        </div>
+      </div>
+    </div>
+
+    <!-- Main Workbench View (Hidden until team is loaded) -->
+    <div id="viewDecision" class="workbench-grid hidden">
       <!-- Left Panel: Team Facts & Pitch -->
       <section class="panel">
         <div class="panel-header">
@@ -954,13 +1048,32 @@
 
     // Auto-clean pasted URL into pure numeric Team ID
     const teamInputEl = document.getElementById('teamInput');
-    teamInputEl.addEventListener('input', () => {
-      const cleaned = extractNumericTeamId(teamInputEl.value);
-      if (cleaned !== teamInputEl.value) teamInputEl.value = cleaned;
-    });
-    teamInputEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') loadTeam();
-    });
+    const landingInputEl = document.getElementById('landingInput');
+
+    function bindIdCleaner(el, onEnter) {
+      el.addEventListener('input', () => {
+        const cleaned = extractNumericTeamId(el.value);
+        if (cleaned !== el.value) el.value = cleaned;
+      });
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') onEnter();
+      });
+    }
+    bindIdCleaner(teamInputEl, () => loadTeam());
+    bindIdCleaner(landingInputEl, () => loadFromLanding());
+
+    // Render recent Team ID shortcut on landing page if saved
+    (function initRecentTeam() {
+      try {
+        const saved = localStorage.getItem('onemove_recent_team');
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          const box = document.getElementById('recentTeamsBox');
+          box.innerHTML = `<button class="ghost" onclick="loadTeam('${escapeHtml(parsed.id)}')">上次查看：${escapeHtml(parsed.name || parsed.id)} (${escapeHtml(parsed.id)}) ➔</button>`;
+          box.classList.remove('hidden');
+        }
+      } catch (e) {}
+    })();
 
     const chatInputEl = document.getElementById('chatInput');
     chatInputEl.addEventListener('keydown', (e) => {
@@ -1007,23 +1120,41 @@
 
     function setRunning(flag) {
       state.isRunning = flag;
-      ['newChatBtn', 'sendBtn', 'loadBtn'].forEach(id => {
+      ['newChatBtn', 'sendBtn', 'loadBtn', 'landingLoadBtn'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.disabled = flag;
       });
     }
 
-    async function loadTeam() {
-      const cleanedId = extractNumericTeamId(teamInputEl.value);
+    function loadFromLanding() {
+      loadTeam(landingInputEl.value);
+    }
+
+    function showLoadError(msg, retryTarget) {
+      const onLanding = !document.getElementById('landingGate').classList.contains('hidden');
+      const box = document.getElementById(onLanding ? 'landingErrorBox' : 'snapshotErrorBox');
+      box.innerHTML = `${escapeHtml(msg)} <button style="margin-left:8px;" onclick="loadTeam('${escapeHtml(retryTarget)}')">重试</button>`;
+      box.classList.remove('hidden');
+    }
+
+    async function loadTeam(overrideId) {
+      const raw = overrideId !== undefined ? String(overrideId) : teamInputEl.value;
+      const cleanedId = extractNumericTeamId(raw);
       teamInputEl.value = cleanedId;
-      const errBox = document.getElementById('snapshotErrorBox');
-      errBox.classList.add('hidden');
+      landingInputEl.value = cleanedId;
+
+      document.getElementById('snapshotErrorBox').classList.add('hidden');
+      document.getElementById('landingErrorBox').classList.add('hidden');
 
       if (!cleanedId) {
-        errBox.textContent = '请输入你的 FPL Team ID 或粘贴官网球队链接。';
-        errBox.classList.remove('hidden');
+        showLoadError('请输入你的 FPL Team ID 或粘贴官网球队链接。', '');
         return;
       }
+
+      const lBtn = document.getElementById('landingLoadBtn');
+      const tBtn = document.getElementById('loadBtn');
+      if (lBtn) { lBtn.disabled = true; lBtn.textContent = '正在载入球队…'; }
+      if (tBtn) { tBtn.disabled = true; }
 
       try {
         const resp = await fetch('/api/snapshot', {
@@ -1033,10 +1164,15 @@
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          errBox.innerHTML = `${escapeHtml(data.detail || '拉取球队失败，请稍后重试。')} <button style="margin-left:8px;" onclick="loadTeam()">重试</button>`;
-          errBox.classList.remove('hidden');
+          showLoadError(data.detail || '拉取球队失败，请稍后重试。', cleanedId);
           return;
         }
+
+        // Enter workbench view on first successful load
+        document.getElementById('landingGate').classList.add('hidden');
+        document.getElementById('topbarEntry').classList.remove('hidden');
+        document.getElementById('topbarTabs').classList.remove('hidden');
+        switchTab('decision');
 
         state.snapshot = data.snapshot;
         state.teamId = data.snapshot.team_id;
@@ -1044,6 +1180,13 @@
         state.lastRunId = null;
         state.highlightSellIds = new Set();
         state.highlightCaptainName = '';
+
+        try {
+          localStorage.setItem(
+            'onemove_recent_team',
+            JSON.stringify({ id: String(data.snapshot.team_id), name: data.snapshot.team_name })
+          );
+        } catch (e) {}
 
         renderSnapshot(data.snapshot);
         renderHistory(data.history || []);
@@ -1074,8 +1217,10 @@
           await executeAgentTurn({ userPrompt: '', isFollowUp: false });
         }
       } catch (err) {
-        errBox.innerHTML = `网络连接异常，请检查本地服务是否运行。 <button style="margin-left:8px;" onclick="loadTeam()">重试</button>`;
-        errBox.classList.remove('hidden');
+        showLoadError('网络连接异常，请检查本地服务是否运行。', cleanedId);
+      } finally {
+        if (lBtn) { lBtn.disabled = false; lBtn.textContent = '进入决策台 ➔'; }
+        if (tBtn) { tBtn.disabled = false; }
       }
     }
 
