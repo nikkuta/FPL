@@ -1,0 +1,573 @@
+"""SQLite persistence & deterministic post-GW review scoring (Task 4)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Literal
+
+import httpx
+from pydantic import BaseModel, Field
+
+from backend.agent import AgentOutputPayload, AgentRunResult, TraceStep
+from backend.fpl_client import FPL_BASE_URL, FPLUpstreamError
+from backend.models import Position, TeamSnapshot
+
+UserAction = Literal["pending", "adopted_move", "adopted_hold", "ignored"]
+
+
+class StorageError(Exception):
+    """User-facing storage or review error."""
+
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+class TeamCalibration(BaseModel):
+    team_id: int
+    calibrated_ft: int | None = Field(default=None, ge=1, le=5)
+    selling_price_overrides: dict[int, float] = Field(default_factory=dict)
+    updated_at: str
+
+
+class DecisionRunRecord(BaseModel):
+    run_id: str
+    team_id: int
+    gw: int
+    snapshot: TeamSnapshot
+    user_constraints: str = ""
+    pasted_news: str = ""
+    recommendation: AgentOutputPayload | None = None
+    validated_move_detail: dict[str, Any] | None = None
+    reasoning_trace: list[TraceStep] = Field(default_factory=list)
+    user_action: UserAction = "pending"
+    created_at: str
+
+
+class PostGWReview(BaseModel):
+    run_id: str
+    gw: int
+    actual_points: int
+    hold_baseline_points: int
+    delta: int
+    bad_case_tag: str = ""
+    reviewed_at: str
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def apply_calibration(
+    snapshot: TeamSnapshot, calibration: TeamCalibration | None
+) -> TeamSnapshot:
+    """Return a copy of TeamSnapshot with saved FT & selling price overrides applied."""
+    if calibration is None:
+        return snapshot
+
+    updated = snapshot.model_copy(deep=True)
+    if calibration.calibrated_ft is not None:
+        updated.free_transfers = calibration.calibrated_ft
+        updated.ft_is_calibrated = True
+
+    for p in updated.players:
+        if p.id in calibration.selling_price_overrides:
+            p.selling_price = round(float(calibration.selling_price_overrides[p.id]), 1)
+            p.price_is_estimated = False
+
+    return updated
+
+
+class SQLiteStorage:
+    """Single-file SQLite ledger for calibrations, decision runs, and reviews."""
+
+    def __init__(self, db_path: str | Path = "data/onemove.db") -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS team_calibrations (
+                    team_id INTEGER PRIMARY KEY,
+                    calibrated_ft INTEGER,
+                    selling_price_overrides TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS decision_runs (
+                    run_id TEXT PRIMARY KEY,
+                    team_id INTEGER NOT NULL,
+                    gw INTEGER NOT NULL,
+                    snapshot_json TEXT NOT NULL,
+                    user_constraints TEXT NOT NULL DEFAULT '',
+                    pasted_news TEXT NOT NULL DEFAULT '',
+                    recommendation_json TEXT,
+                    validated_move_json TEXT,
+                    reasoning_trace_json TEXT NOT NULL DEFAULT '[]',
+                    user_action TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_runs_team_gw
+                ON decision_runs (team_id, gw, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS post_gw_reviews (
+                    run_id TEXT PRIMARY KEY,
+                    gw INTEGER NOT NULL,
+                    actual_points INTEGER NOT NULL,
+                    hold_baseline_points INTEGER NOT NULL,
+                    delta INTEGER NOT NULL,
+                    bad_case_tag TEXT NOT NULL DEFAULT '',
+                    reviewed_at TEXT NOT NULL
+                );
+                """
+            )
+
+    # ------------------------------------------------------------------
+    # Table 1: team_calibrations
+    # ------------------------------------------------------------------
+    def save_calibration(
+        self,
+        team_id: int,
+        *,
+        calibrated_ft: int | None = None,
+        selling_price_overrides: dict[int, float] | None = None,
+    ) -> TeamCalibration:
+        existing = self.get_calibration(team_id)
+        merged_ft = calibrated_ft if calibrated_ft is not None else (existing.calibrated_ft if existing else None)
+        merged_prices = dict(existing.selling_price_overrides) if existing else {}
+        if selling_price_overrides:
+            for pid, price in selling_price_overrides.items():
+                merged_prices[int(pid)] = round(float(price), 1)
+
+        now = _now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO team_calibrations (team_id, calibrated_ft, selling_price_overrides, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(team_id) DO UPDATE SET
+                    calibrated_ft = excluded.calibrated_ft,
+                    selling_price_overrides = excluded.selling_price_overrides,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    team_id,
+                    merged_ft,
+                    json.dumps({str(k): v for k, v in merged_prices.items()}),
+                    now,
+                ),
+            )
+        return TeamCalibration(
+            team_id=team_id,
+            calibrated_ft=merged_ft,
+            selling_price_overrides=merged_prices,
+            updated_at=now,
+        )
+
+    def get_calibration(self, team_id: int) -> TeamCalibration | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM team_calibrations WHERE team_id = ?", (team_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        raw_overrides = json.loads(row["selling_price_overrides"] or "{}")
+        return TeamCalibration(
+            team_id=int(row["team_id"]),
+            calibrated_ft=row["calibrated_ft"],
+            selling_price_overrides={int(k): float(v) for k, v in raw_overrides.items()},
+            updated_at=row["updated_at"],
+        )
+
+    # ------------------------------------------------------------------
+    # Table 2: decision_runs
+    # ------------------------------------------------------------------
+    def save_decision_run(
+        self,
+        run_id: str,
+        snapshot: TeamSnapshot,
+        agent_result: AgentRunResult,
+        *,
+        user_constraints: str = "",
+        pasted_news: str = "",
+        user_action: UserAction = "pending",
+    ) -> DecisionRunRecord:
+        now = _now_iso()
+        rec_json = (
+            agent_result.recommendation.model_dump_json()
+            if agent_result.recommendation is not None
+            else None
+        )
+        val_json = (
+            json.dumps(agent_result.validated_move_detail, ensure_ascii=False)
+            if agent_result.validated_move_detail is not None
+            else None
+        )
+        trace_json = json.dumps(
+            [s.model_dump() for s in agent_result.reasoning_trace], ensure_ascii=False
+        )
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO decision_runs (
+                    run_id, team_id, gw, snapshot_json, user_constraints, pasted_news,
+                    recommendation_json, validated_move_json, reasoning_trace_json,
+                    user_action, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    snapshot_json = excluded.snapshot_json,
+                    user_constraints = excluded.user_constraints,
+                    pasted_news = excluded.pasted_news,
+                    recommendation_json = excluded.recommendation_json,
+                    validated_move_json = excluded.validated_move_json,
+                    reasoning_trace_json = excluded.reasoning_trace_json,
+                    user_action = excluded.user_action
+                """,
+                (
+                    run_id,
+                    snapshot.team_id,
+                    snapshot.gw,
+                    snapshot.model_dump_json(),
+                    user_constraints,
+                    pasted_news,
+                    rec_json,
+                    val_json,
+                    trace_json,
+                    user_action,
+                    now,
+                ),
+            )
+        return self.get_decision_run(run_id)
+
+    def _row_to_run(self, row: sqlite3.Row) -> DecisionRunRecord:
+        rec_raw = row["recommendation_json"]
+        val_raw = row["validated_move_json"]
+        trace_raw = json.loads(row["reasoning_trace_json"] or "[]")
+        return DecisionRunRecord(
+            run_id=row["run_id"],
+            team_id=int(row["team_id"]),
+            gw=int(row["gw"]),
+            snapshot=TeamSnapshot.model_validate_json(row["snapshot_json"]),
+            user_constraints=row["user_constraints"],
+            pasted_news=row["pasted_news"],
+            recommendation=AgentOutputPayload.model_validate_json(rec_raw) if rec_raw else None,
+            validated_move_detail=json.loads(val_raw) if val_raw else None,
+            reasoning_trace=[TraceStep.model_validate(item) for item in trace_raw],
+            user_action=row["user_action"],
+            created_at=row["created_at"],
+        )
+
+    def get_decision_run(self, run_id: str) -> DecisionRunRecord:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM decision_runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        if row is None:
+            raise StorageError(f"未找到对应的决策记录（run_id={run_id}）。", status_code=404)
+        return self._row_to_run(row)
+
+    def update_user_action(self, run_id: str, user_action: UserAction) -> DecisionRunRecord:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE decision_runs SET user_action = ? WHERE run_id = ?",
+                (user_action, run_id),
+            )
+            if cur.rowcount == 0:
+                raise StorageError(f"未找到对应的决策记录（run_id={run_id}）。", status_code=404)
+        return self.get_decision_run(run_id)
+
+    def list_decision_runs(self, team_id: int, limit: int = 20) -> list[DecisionRunRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM decision_runs WHERE team_id = ? ORDER BY created_at DESC LIMIT ?",
+                (team_id, limit),
+            ).fetchall()
+        return [self._row_to_run(r) for r in rows]
+
+    def list_unreviewed_runs(self, team_id: int, limit: int = 2) -> list[DecisionRunRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.* FROM decision_runs d
+                LEFT JOIN post_gw_reviews r ON d.run_id = r.run_id
+                WHERE d.team_id = ? AND r.run_id IS NULL
+                ORDER BY d.created_at DESC
+                LIMIT ?
+                """,
+                (team_id, limit),
+            ).fetchall()
+        return [self._row_to_run(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Table 3: post_gw_reviews
+    # ------------------------------------------------------------------
+    def save_review(self, review: PostGWReview) -> PostGWReview:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO post_gw_reviews (
+                    run_id, gw, actual_points, hold_baseline_points, delta, bad_case_tag, reviewed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    actual_points = excluded.actual_points,
+                    hold_baseline_points = excluded.hold_baseline_points,
+                    delta = excluded.delta,
+                    bad_case_tag = excluded.bad_case_tag,
+                    reviewed_at = excluded.reviewed_at
+                """,
+                (
+                    review.run_id,
+                    review.gw,
+                    review.actual_points,
+                    review.hold_baseline_points,
+                    review.delta,
+                    review.bad_case_tag,
+                    review.reviewed_at,
+                ),
+            )
+        return review
+
+    def get_review(self, run_id: str) -> PostGWReview | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM post_gw_reviews WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return PostGWReview(
+            run_id=row["run_id"],
+            gw=int(row["gw"]),
+            actual_points=int(row["actual_points"]),
+            hold_baseline_points=int(row["hold_baseline_points"]),
+            delta=int(row["delta"]),
+            bad_case_tag=row["bad_case_tag"],
+            reviewed_at=row["reviewed_at"],
+        )
+
+    def update_bad_case_tag(self, run_id: str, bad_case_tag: str) -> PostGWReview:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE post_gw_reviews SET bad_case_tag = ? WHERE run_id = ?",
+                (bad_case_tag, run_id),
+            )
+            if cur.rowcount == 0:
+                raise StorageError(f"未找到对应的复盘记录（run_id={run_id}）。", status_code=404)
+        review = self.get_review(run_id)
+        assert review is not None
+        return review
+
+
+# ------------------------------------------------------------------
+# Deterministic Post-GW Live Scoring (0 LLM Tokens)
+# ------------------------------------------------------------------
+
+
+def score_lineup_from_live(
+    starters: list[tuple[int, Position]],
+    bench: list[tuple[int, Position]],
+    captain_id: int,
+    vice_captain_id: int,
+    live_elements: dict[int, tuple[int, int]],
+) -> int:
+    """Score a 15-man lineup from live `(total_points, minutes)` with auto-subs & VC."""
+    def _pts(pid: int) -> int:
+        return live_elements.get(pid, (0, 0))[0]
+
+    def _mins(pid: int) -> int:
+        return live_elements.get(pid, (0, 0))[1]
+
+    final_xi: list[tuple[int, Position]] = []
+    used_bench: set[int] = set()
+
+    bench_gkps = [b for b in bench if b[1] == "GKP"]
+    bench_outfield = [b for b in bench if b[1] != "GKP"]
+
+    # First pass: keep playing starters, track absent ones
+    absent_starters: list[tuple[int, Position]] = []
+    for pid, pos in starters:
+        if _mins(pid) > 0:
+            final_xi.append((pid, pos))
+        else:
+            absent_starters.append((pid, pos))
+
+    # Auto-sub GKP if needed
+    for pid, pos in absent_starters:
+        if pos == "GKP":
+            for b_id, b_pos in bench_gkps:
+                if b_id not in used_bench and _mins(b_id) > 0:
+                    final_xi.append((b_id, b_pos))
+                    used_bench.add(b_id)
+                    break
+
+    # Auto-sub outfielders preserving >=3 DEF and >=1 FWD
+    for pid, pos in absent_starters:
+        if pos == "GKP":
+            continue
+        cur_defs = sum(1 for _, p in final_xi if p == "DEF")
+        cur_fwds = sum(1 for _, p in final_xi if p == "FWD")
+        remaining_abs = len([x for x in absent_starters if x[1] != "GKP"]) - len(
+            [bid for bid in used_bench if any(b[0] == bid and b[1] != "GKP" for b in bench)]
+        )
+        # Try bench outfielders in order
+        for b_id, b_pos in bench_outfield:
+            if b_id in used_bench or _mins(b_id) <= 0:
+                continue
+            new_defs = cur_defs + (1 if b_pos == "DEF" else 0)
+            new_fwds = cur_fwds + (1 if b_pos == "FWD" else 0)
+            slots_after = max(0, remaining_abs - 1)
+            if new_defs + slots_after >= 3 and new_fwds + slots_after >= 1:
+                final_xi.append((b_id, b_pos))
+                used_bench.add(b_id)
+                break
+
+    total = sum(_pts(pid) for pid, _ in final_xi)
+    final_ids = {pid for pid, _ in final_xi}
+
+    if captain_id in final_ids and _mins(captain_id) > 0:
+        total += _pts(captain_id)
+    elif vice_captain_id in final_ids and _mins(vice_captain_id) > 0:
+        total += _pts(vice_captain_id)
+
+    return total
+
+
+def compute_post_gw_review(
+    run: DecisionRunRecord,
+    live_elements: dict[int, tuple[int, int]],
+    *,
+    gw_finished: bool,
+    manual_actual_points: int | None = None,
+    bad_case_tag: str = "",
+) -> PostGWReview:
+    """Compute Hold Baseline vs Actual/Adopted score for a DecisionRunRecord."""
+    if not gw_finished:
+        raise StorageError(f"第 {run.gw} 轮比赛尚未全部结束，暂不可进行赛后复盘。", status_code=409)
+
+    snap = run.snapshot
+    orig_starters = [(p.id, p.pos) for p in snap.players if p.is_starter]
+    orig_bench = [
+        (p.id, p.pos)
+        for p in sorted((p for p in snap.players if not p.is_starter), key=lambda x: x.bench_order)
+    ]
+    orig_cap = next((p.id for p in snap.players if p.is_captain), orig_starters[0][0])
+    orig_vc = next((p.id for p in snap.players if p.is_vice_captain), orig_starters[1][0])
+
+    hold_pts = score_lineup_from_live(
+        orig_starters, orig_bench, orig_cap, orig_vc, live_elements
+    )
+
+    if manual_actual_points is not None:
+        actual_pts = int(manual_actual_points)
+    elif run.user_action == "adopted_hold":
+        actual_pts = hold_pts
+    elif (
+        run.validated_move_detail is not None
+        and "lineup" in run.validated_move_detail
+    ):
+        lineup = run.validated_move_detail["lineup"]
+        rec_starters = [(int(p["id"]), p["pos"]) for p in lineup["starters"]]
+        rec_bench = [(int(p["id"]), p["pos"]) for p in lineup["bench"]]
+        rec_cap = int(lineup["captain"]["id"])
+        rec_vc = int(lineup["vice_captain"]["id"])
+        hit_pts = int(run.validated_move_detail.get("hit_points", 0))
+        actual_pts = (
+            score_lineup_from_live(rec_starters, rec_bench, rec_cap, rec_vc, live_elements)
+            - hit_pts
+        )
+    else:
+        actual_pts = hold_pts
+
+    return PostGWReview(
+        run_id=run.run_id,
+        gw=run.gw,
+        actual_points=actual_pts,
+        hold_baseline_points=hold_pts,
+        delta=actual_pts - hold_pts,
+        bad_case_tag=bad_case_tag,
+        reviewed_at=_now_iso(),
+    )
+
+
+async def fetch_gw_live_scores(
+    gw: int,
+    *,
+    timeout_seconds: float = 10.0,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[bool, dict[int, tuple[int, int]]]:
+    """Fetch `(gw_finished, {player_id: (total_points, minutes)})` from FPL API."""
+    async with httpx.AsyncClient(
+        timeout=timeout_seconds,
+        headers={"User-Agent": "OneMoveFPL/0.1"},
+        transport=transport,
+    ) as client:
+        try:
+            boot_resp = await client.get(f"{FPL_BASE_URL}/bootstrap-static/")
+            live_resp = await client.get(f"{FPL_BASE_URL}/event/{gw}/live/")
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            raise FPLUpstreamError("网络超时") from exc
+
+    if boot_resp.status_code >= 400 or live_resp.status_code >= 400:
+        code = max(boot_resp.status_code, live_resp.status_code)
+        raise FPLUpstreamError(str(code), status_code=code)
+
+    boot_data = boot_resp.json()
+    live_data = live_resp.json()
+
+    ev = next((e for e in boot_data.get("events", []) if int(e.get("id", 0)) == gw), None)
+    gw_finished = bool(ev.get("finished", False)) if ev else False
+
+    scores: dict[int, tuple[int, int]] = {}
+    for el in live_data.get("elements", []):
+        pid = int(el["id"])
+        stats = el.get("stats", {})
+        scores[pid] = (int(stats.get("total_points", 0)), int(stats.get("minutes", 0)))
+
+    return gw_finished, scores
+
+
+LiveFetcher = Callable[[int], Awaitable[tuple[bool, dict[int, tuple[int, int]]]]]
+
+
+async def auto_review_pending_runs(
+    storage: SQLiteStorage,
+    team_id: int,
+    *,
+    live_fetcher: LiveFetcher | None = None,
+    limit: int = 2,
+) -> list[PostGWReview]:
+    """Lazy auto-review up to `limit` unreviewed runs for `team_id` when finished (0 LLM tokens)."""
+    pending = storage.list_unreviewed_runs(team_id, limit=limit)
+    if not pending:
+        return []
+
+    fetcher = live_fetcher or fetch_gw_live_scores
+    reviews: list[PostGWReview] = []
+    gw_cache: dict[int, tuple[bool, dict[int, tuple[int, int]]]] = {}
+
+    for run in pending:
+        if run.gw not in gw_cache:
+            gw_cache[run.gw] = await fetcher(run.gw)
+        finished, live_elements = gw_cache[run.gw]
+        if not finished:
+            continue
+        review = compute_post_gw_review(run, live_elements, gw_finished=True)
+        storage.save_review(review)
+        reviews.append(review)
+
+    return reviews
