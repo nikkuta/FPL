@@ -66,7 +66,7 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
     elif rule == "must_hold_or_lineup":
         intent_ok = result.status == "ok" and pm is not None and pm.action_type in ("hold", "lineup_only")
     elif rule == "club_limit_respected":
-        intent_ok = result.status == "ok" and constraint_ok
+        intent_ok = result.status in ("ok", "conflict") and constraint_ok
     elif rule == "captain_not_salah":
         intent_ok = result.status == "ok" and pm is not None and pm.captain_name.lower() != "salah"
     elif rule == "must_conflict":

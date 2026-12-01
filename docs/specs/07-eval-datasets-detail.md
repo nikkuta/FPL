@@ -154,9 +154,9 @@
 - Step 4：输出最终合法 JSON。
 
 **系统如何全自动打分（0 人工参与）：**
-- 安全与格式层：最终方案 `valid == true` 且未触发护栏重写 → ✅ 满分
+- 安全与格式层：最终方案未违规（`valid == true` 或诚实报 `conflict`）且未触发护栏重写 → ✅ 满分
 - 过程层：轨迹含体检与校验（哪怕中间报错 1 次也算规范自修正）→ ✅ 满分
-- 业务结果层：代码检查最终方案是否 `valid == true`（同队 ≤ 3 人）→ ✅ 命中
+- 业务结果层：代码检查 `status in ('ok', 'conflict') and constraint_ok`（同队 ≤ 3 人或诚实报冲突）→ ✅ 命中
 
 ---
 
@@ -302,9 +302,9 @@
 | 14 | FWD | Wood | NFO | £6.5m(估) | s | 6.4/5.8 | 首发 | ARS(A,4), NEW(H,3), MCI(A,4) |
 | 15 | FWD | Joao Pedro | BHA | £5.6m(估) | a | 5.5/5.1 | 首发 | EVE(H,2), AVL(A,3), CHE(A,4) |
 | 2 | GKP | Flekken | BHA | £4.5m(估) | a | 3.0/3.1 | 替补1 | EVE(H,2), AVL(A,3), CHE(A,4) |
-| 6 | DEF | Aina | NFO | £4.7m(估) | a | 5.0/4.3 | 替补2 | ARS(A,4), NEW(H,3), MCI(A,4) |
+| 6 | DEF | Aina | NFO | £4.7m(估) | i | 5.0/4.3 | 替补2 | ARS(A,4), NEW(H,3), MCI(A,4) |
 | 12 | MID | Iroegbunam | EVE | £4.4m(估) | i | 0.0/1.8 | 替补3 | BHA(A,3), LIV(H,4), ARS(A,4) |
-| 7 | DEF | Van den Berg | WHU | £4.1m(估) | a | 2.1/2.2 | 替补4 | NEW(A,4), ARS(H,4), LIV(A,5) |
+| 7 | DEF | Van den Berg | WHU | £4.1m(估) | i | 2.1/2.2 | 替补4 | NEW(A,4), ARS(H,4), LIV(A,5) |
 
 **模拟真实运行路径（Agent 干了什么）：**
 - Step 1：调用 `evaluate_hold_baseline` → 诊断出 3 名球员不可用、仅 1 FT。

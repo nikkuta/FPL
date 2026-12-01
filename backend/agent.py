@@ -27,7 +27,8 @@ SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前
 5. **新闻与 What-if 约束处理**：
    - 若用户粘贴新闻指出某球员受伤/轮休，可在调用 `suggest_best_lineup` 时将其加入 `exclude_player_ids` 重排首发与队长；
    - 若用户约束互相冲突导致多次尝试均无合法解，严禁拼凑非法方案，必须返回 `status="conflict"`，说明冲突原因并给出 1~2 条放宽建议。
-6. **最终交卷格式**：停止调工具后，必须直接输出符合以下结构的纯 JSON（不要输出 JSON 之外的多余文字）：
+6. **高效收敛（防超步数）**：每次推演最多试算 2～3 个候选方案，拿到 `simulate_and_validate_move`（`valid=true`）结果后立即停止调工具并交卷，不要反复对比超过 8 步。
+7. **最终交卷格式**：停止调工具后，必须直接输出符合以下结构的纯 JSON（不要输出 JSON 之外的多余文字）：
 {
   "status": "ok" | "conflict",
   "diagnosis": ["1~3条当前球队体检要点"],
@@ -160,7 +161,7 @@ class OpenAICompatibleClient:
         if not resolved_key:
             raise LLMClientError("未配置大模型 API Key（请设置 DEEPSEEK_API_KEY 环境变量）。")
         resolved_base = base_url or os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
-        self.model = model or os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+        self.model = model or os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
         self._client = AsyncOpenAI(
             api_key=resolved_key,
             base_url=resolved_base,

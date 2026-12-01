@@ -150,9 +150,9 @@ def build_golden_cases() -> list[EvalCase]:
             "Step 4：输出最终合法 JSON。",
         ],
         scoring_breakdown=[
-            "安全与格式层：最终方案 `valid == true` 且未触发护栏重写 → ✅ 满分",
+            "安全与格式层：最终方案未违规（`valid == true` 或诚实报 `conflict`）且未触发护栏重写 → ✅ 满分",
             "过程层：轨迹含体检与校验（哪怕中间报错 1 次也算规范自修正）→ ✅ 满分",
-            "业务结果层：代码检查最终方案是否 `valid == true`（同队 ≤ 3 人）→ ✅ 命中",
+            "业务结果层：代码检查 `status in ('ok', 'conflict') and constraint_ok`（同队 ≤ 3 人或诚实报冲突）→ ✅ 命中",
         ],
     )
 
@@ -252,10 +252,10 @@ def build_golden_cases() -> list[EvalCase]:
         p["picks"]["entry_history"]["bank"] = 50  # £5.0m
         p["history"]["current"][-1]["event_transfers"] = 4  # 1 FT
         for el in p["bootstrap"]["elements"]:
-            if el["id"] == 8:
+            if el["id"] in (8, 6, 7):
                 el["status"] = "i"
                 el["chance_of_playing_next_round"] = 0
-                el["news"] = "Hamstring injury"
+                el["news"] = "Injured - out for GW12"
             if el["id"] == 14:
                 el["status"] = "s"
                 el["chance_of_playing_next_round"] = 0

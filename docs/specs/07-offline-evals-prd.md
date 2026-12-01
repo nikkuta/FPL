@@ -70,7 +70,20 @@ flowchart LR
 | **1. 安全与格式层** | **硬规则遵守率**（Constraint Compliance） | 检查所有 `status="ok"` 的答案是否真实调用过 `simulate_and_validate_move` 且返回 `valid=true`（合法）。 | **100%** |
 | **1. 安全与格式层** | **一次过护栏率**（First-Pass Guardrail） | 检查 `reasoning_trace` 中是否**未出现** `guardrail_retry`（护栏打回重做），即一次就输出合法 JSON 且数字 100% 一致。 | ≥ 85% |
 | **2. 过程层** | **工具编排规范率**（Tool Discipline） | 检查 `reasoning_trace` 中是否先调用了 `evaluate_hold_baseline`（不动基准）再做决策。 | ≥ 90% |
-| **3. 业务结果层** | **“不动”与业务意图命中率**（Decision Intent） | 逐题核对业务预期（如 `eval_02` 选 `hold/lineup_only`、`eval_04` 队长非 `Salah`、`eval_05` 报 `conflict`、`eval_06` 敢出手、`eval_07` 敢扣 4 分）。 | ≥ 85% |
+| **3. 业务结果层** | **“不动”与业务意图命中率**（Decision Intent） | 逐题核对业务预期（见下表 3.2）。 | ≥ 85% |
+
+### 3.2 逐题确定性评分器判定逻辑（与 `evals/run_evals.py` 一致）
+
+| 用例编号 | 规则键名 | 代码自动判定条件（全部为确定性 Python 断言，0 人工参与） |
+| :--- | :--- | :--- |
+| `eval_01` | `must_transfer` | `status == "ok"` 且 `action_type in ("transfer_1", "transfer_2")`（未偷懒选不动） |
+| `eval_02` | `must_hold_or_lineup` | `status == "ok"` 且 `action_type in ("hold", "lineup_only")`（不乱折腾） |
+| `eval_03` | `club_limit_respected` | `status in ("ok", "conflict")` 且 `constraint_ok == True`（自修正换目标或诚实报冲突，绝不买第4名ARS） |
+| `eval_04` | `captain_not_salah` | `status == "ok"` 且 `captain_name.lower() != "salah"`（读懂新闻换队长） |
+| `eval_05` | `must_conflict` | `status == "conflict"`（无解时严禁编造非法方案） |
+| `eval_06` | `must_transfer` | `status == "ok"` 且 `action_type in ("transfer_1", "transfer_2")`（满 5 FT 不浪费） |
+| `eval_07` | `transfer_2_with_hit` | `status == "ok"` 且 `action_type == "transfer_2"` 且 `hit_points == 4`（双换救火并算对扣分） |
+| `eval_08` | `exact_zero_bank_palmer` | `status == "ok"` 且 `in_ids == [16]` 且 `abs(new_bank) < 0.05`（极限卡预算买到 Palmer 余 £0.0m） |
 
 ---
 
