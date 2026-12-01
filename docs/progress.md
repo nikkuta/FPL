@@ -1,11 +1,11 @@
 # 项目进度与决策记录（Progress & Decisions）
 
-> **当前阶段**：**Phase 1.1 + Phase 1.2（第一阶段闭环与离线评测基线）** 已全部完成  
-> **当前任务**：8 道黄金考卷与 3 层自动评分器已就绪（50/50 单测通过），等待真实 `DEEPSEEK_API_KEY` 实网联调与浏览器验收
+> **当前阶段**：**Phase 1.1 + Phase 1.2（第一阶段闭环与离线评测基线）** 已全部完成，准备进入 **Phase 2（路线 A：在线前向评测闭环）**  
+> **当前任务**：8 道黄金考卷与 3 层自动评分器已就绪（50/50 单测通过，`deepseek-flash` 实网离线评测 4 项指标均达 100%）；待完成本地浏览器端到端验收并开启真实 GW 前向跟踪
 
 ---
 
-## 1. Phase 0 → Phase 1 路线图进度
+## 1. Phase 0 → Phase 2 路线图进度
 
 - [x] **仓库初始化与协作规范**：`AGENTS.md`（根目录）与 `docs/prompts.md` 已入库
 - [x] **Phase 0.0 领域规则与竞品深度调研**：`docs/00-fpl-domain-research.md` 与 `docs/00-competitor-research.md` 已确认
@@ -19,7 +19,11 @@
   - [x] **Task 4：SQLite 持久化与赛后复盘计分**（`docs/specs/04-storage-and-review-prd.md`、`backend/storage.py`、`tests/test_storage.py`）
   - [x] **Task 5：FastAPI 接口层与 SSE 流式编排**（`docs/specs/05-fastapi-and-sse-prd.md`、`backend/main.py`、`tests/test_api.py`）
   - [x] **Task 6：轻量单页工作台前端与端到端联调**（`docs/specs/06-frontend-workbench-prd.md`、`frontend/index.html`）
-- [x] **Phase 1.2 第一阶段验收用例与离线评测基线**：已完成（`docs/specs/07-offline-evals-prd.md`、`docs/specs/07-eval-datasets-detail.md`、`evals/cases.py`、`evals/run_evals.py`、`tests/test_evals.py`）
+- [x] **Phase 1.2 第一阶段验收用例与离线评测基线**：已完成（`docs/specs/07-offline-evals-prd.md`、`docs/specs/07-eval-datasets-detail.md`、`evals/cases.py`、`evals/run_evals.py`、`tests/test_evals.py`，`deepseek-flash` 实网 4 项指标 100%）
+- [ ] **Phase 2（路线 A）：在线前向评测闭环与真实赛果校准**
+  - [ ] 本地启动后端 + 浏览器端到端验收（真实 `Team ID` + 真实 `DEEPSEEK_API_KEY`）
+  - [ ] 连续 2～3 个真实 GW 前向跟踪：赛前建议 → HITL 采纳记录 → 赛后 `/review` 实际得分 vs. Hold Baseline
+  - [ ] 收集真实 Bad Case 并反哺扩充离线黄金评测集（8 题 → 20+ 题）及多模型横向对比
 
 ---
 
@@ -40,14 +44,16 @@
 | D-11 | 外部 API 异常处理 | **直接明确报错 + 重试按钮（不擅自切样例）** | 避免查自己球队超时却看到别人样例产生歧义；样例仅作为入口显式按钮 |
 | D-12 | Agent 编排方式 | **原生轻量 Tool-Calling 循环（上限 8 步）** | 零黑盒框架（不用 LangGraph），方便 PM 走查工具调用轨迹与做离线 Evals |
 | D-13 | 大模型接入协议 | **统一 OpenAI 兼容接口（默认 DeepSeek API）** | 性价比高，且跑 Evals 时可零改代码横向对比不同模型 |
+| D-14 | 离线评测基准集 | **8 道黄金考卷 + 3 层自动评分器（Phase 1.2 已落地）** | 覆盖正常/缺钱/伤停/重名/追问/Hold/冲突/预算边界，`deepseek-flash` 实测 100% |
+| D-15 | Phase 2 主线方向 | **路线 A：先做在线前向评测闭环与真实赛果校准** | 用真实 GW 跑通赛前建议 → 采纳 → 赛后 `/review` 对比 Baseline，积累 Bad Case 反哺 Evals |
+| D-16 | 运行环境与数据存放 | **家里电脑跑本地后端与 SQLite，公司电脑仅做开发与单测** | 暂不上云；单机持久化 `data/onemove.db`，避免双端同步锁冲突 |
 
 ---
 
 ## 3. 待定事项（Open Questions）
 
+> 注：Phase 0~1 的 `Q-01` ~ `Q-04`（异常流转、Hold 基线、Web/SQLite 选型、离线评测集）均已在对应阶段规格文档与代码实现中落地关闭。
+
 | 编号 | 待定项 | 预计拍板时机 | 说明 |
 | :--- | :--- | :--- | :--- |
-| Q-01 | 异常状态与重算状态流转细节 | Phase 0.2（流程与状态机） | 例如：输入无效 Team ID、API 超时、加约束后无合法解时界面如何流转 |
-| Q-02 | “不动”的基线收益模型如何定义 | Phase 0.3（系统架构） | 保留 1 个 FT 的多轮机会价值如何量化，避免乱推荐或死守 |
-| Q-03 | 轻量 Web 工作台具体选型与存储方式 | Phase 0.3（系统架构） | 例如 FastAPI + 极简 HTML/JS 或 Streamlit，以及本地 JSON/SQLite 存储 |
-| Q-04 | 离线回放评测集（Offline Replay）来源 | Phase 1.2（评测基线） | 固定历史 Gameweek 快照样例的构造与评测指标阈值 |
+| Q-06 | 在线前向评测的统计看板形态 | Phase 2 | 累积多轮 `/review` 数据后，是否需要在前端增加跨轮次盈亏汇总视图 |
