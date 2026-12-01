@@ -25,13 +25,14 @@ SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前
 3. **严禁心算与重复加分**：所有身价、预算、扣分、赛程必须以工具返回为准；官方 `form` 与 `ppg` **已包含历史 DefCon(+2) 防守贡献分**，`defensive_contribution` 仅用于评估未来保底倾向，切勿在参考分之上重复加分。
 4. **必须过硬规则校验**：任何你准备推荐为主推的方案（含 `hold` / `lineup_only` / `transfer_1` / `transfer_2`），**必须**在本次对话中实际调用过 `simulate_and_validate_move` 且返回 `valid=true`。若工具报错（如超预算、同队超 3 人），请读取报错原因调整方案并重试。
 5. **新闻与 What-if 约束处理**：
-   - 若用户粘贴新闻指出某球员受伤/轮休，可在调用 `suggest_best_lineup` 时将其加入 `exclude_player_ids` 重排首发与队长；
+   - 若用户粘贴新闻指出某球员受伤/轮休，在调用 `suggest_best_lineup` 与 `simulate_and_validate_move` 时均须将其加入 `exclude_player_ids` 重排首发与队长；
    - 若用户约束互相冲突导致多次尝试均无合法解，严禁拼凑非法方案，必须返回 `status="conflict"`，说明冲突原因并给出 1~2 条放宽建议。
 6. **高效收敛（防超步数）**：每次推演最多试算 2～3 个候选方案，拿到 `simulate_and_validate_move`（`valid=true`）结果后立即停止调工具并交卷，不要反复对比超过 8 步。
-7. **最终交卷格式**：停止调工具后，必须直接输出符合以下结构的纯 JSON（不要输出 JSON 之外的多余文字）：
+7. **面向玩家说人话（零代码黑话）**：`headline`、`reason_summary`、`diagnosis`、`alternatives` 均直接展示给真实 FPL 玩家，必须用自然、简洁、有足球味的中文表达，**严禁出现 `valid=true`、`transfer_1`、`lineup_only`、`hold`、`到此停止`、工具函数名或 JSON 字段名等内部开发术语**。
+8. **最终交卷格式**：停止调工具后，必须直接输出符合以下结构的纯 JSON（不要输出 JSON 之外的多余文字）：
 {
   "status": "ok" | "conflict",
-  "diagnosis": ["1~3条当前球队体检要点"],
+  "diagnosis": ["1~3条当前球队体检要点（自然中文，简明扼要）"],
   "primary_move": {
     "action_type": "hold" | "lineup_only" | "transfer_1" | "transfer_2",
     "out_ids": [整型ID列表，不动/仅调阵为[]],
@@ -41,14 +42,14 @@ SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前
     "hit_points": 必须与simulate_and_validate_move返回的hit_points一致,
     "captain_name": "队长简称",
     "vice_captain_name": "副队长简称",
-    "headline": "一句话行动建议标题",
-    "reason_summary": "简明扼要的拍板理由"
+    "headline": "一句话行动建议标题（自然中文，不含代码术语）",
+    "reason_summary": "简明扼要的拍板理由（自然中文，不含 valid=true 等术语）"
   },
   "alternatives": [
     {
       "action_type": "hold" | "lineup_only" | "transfer_1" | "transfer_2",
-      "summary": "备选方案简述",
-      "why_not_primary": "为什么不选它为主推"
+      "summary": "备选方案简述（自然中文）",
+      "why_not_primary": "为什么不选它为主推（自然中文）"
     }
   ],
   "conflict_info": {
@@ -402,11 +403,26 @@ async def run_decision_agent(
     called_tools: set[str] = set()
     guardrail_retries = 0
 
+    tool_call_labels = {
+        "evaluate_hold_baseline": "正在体检当前阵容与不动基线…",
+        "search_transfer_candidates": "正在筛选预算内高潜力转会目标…",
+        "get_player_detail": "正在核查球员近况与未来赛程…",
+        "simulate_and_validate_move": "正在核算预算、同队限制与转会净收益…",
+        "suggest_best_lineup": "正在排定最优首发阵型与正副队长…",
+    }
+    tool_done_labels = {
+        "evaluate_hold_baseline": "已完成阵容体检与不动基线评估",
+        "search_transfer_candidates": "已筛选出可用转会候选人",
+        "get_player_detail": "已获取球员详细数据",
+        "simulate_and_validate_move": "已完成转会规则校验与收益核算",
+        "suggest_best_lineup": "已完成最优首发与队长排阵",
+    }
+
     for step_idx in range(1, MAX_AGENT_STEPS + 1):
         think_step = TraceStep(
             step=step_idx,
             event_type="thinking",
-            message=f"第 {step_idx} 步：Agent 正在分析决策...",
+            message=f"正在综合评估第 {step_idx} 轮推演信息…",
         )
         trace.append(think_step)
         await _emit(on_event, think_step)
@@ -444,7 +460,7 @@ async def run_decision_agent(
                 call_step = TraceStep(
                     step=step_idx,
                     event_type="tool_call",
-                    message=f"调用工具 {tc.name}",
+                    message=tool_call_labels.get(tc.name, f"正在执行 {tc.name}…"),
                     tool_name=tc.name,
                     arguments=tc.arguments,
                 )
@@ -460,10 +476,13 @@ async def run_decision_agent(
                     for k, v in tool_result.items()
                     if k in ("ok", "valid", "error", "new_bank", "remaining_ft", "hit_points", "net_pts_gain", "count")
                 }
+                done_msg = tool_done_labels.get(tc.name, f"已完成 {tc.name}")
+                if tool_result.get("valid") is False and tool_result.get("error"):
+                    done_msg = f"规则拦截并准备调整：{tool_result['error']}"
                 res_step = TraceStep(
                     step=step_idx,
                     event_type="tool_result",
-                    message=f"工具 {tc.name} 返回结果",
+                    message=done_msg,
                     tool_name=tc.name,
                     result_summary=summary,
                 )
