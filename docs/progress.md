@@ -1,7 +1,7 @@
 # 项目进度与决策记录（Progress & Decisions）
 
-> **当前阶段**：**Phase 1.1（第一条最小垂直闭环）** 已完成 → 即将进入 **Phase 1.2（验收用例与离线评测基线 Evals）**  
-> **当前任务**：Task 6 已完成（全套 47/47 后端与接口测试通过，单页工作台就绪）
+> **当前阶段**：**Phase 1.1 + Phase 1.2（第一阶段闭环与离线评测基线）** 已全部完成  
+> **当前任务**：8 道黄金考卷与 3 层自动评分器已就绪（50/50 单测通过），等待真实 `DEEPSEEK_API_KEY` 实网联调与浏览器验收
 
 ---
 
@@ -19,7 +19,7 @@
   - [x] **Task 4：SQLite 持久化与赛后复盘计分**（`docs/specs/04-storage-and-review-prd.md`、`backend/storage.py`、`tests/test_storage.py`）
   - [x] **Task 5：FastAPI 接口层与 SSE 流式编排**（`docs/specs/05-fastapi-and-sse-prd.md`、`backend/main.py`、`tests/test_api.py`）
   - [x] **Task 6：轻量单页工作台前端与端到端联调**（`docs/specs/06-frontend-workbench-prd.md`、`frontend/index.html`）
-- [ ] **Phase 1.2 第一阶段验收用例与离线评测基线**：未开始
+- [x] **Phase 1.2 第一阶段验收用例与离线评测基线**：已完成（`docs/specs/07-offline-evals-prd.md`、`docs/specs/07-eval-datasets-detail.md`、`evals/cases.py`、`evals/run_evals.py`、`tests/test_evals.py`）
 
 ---
 
