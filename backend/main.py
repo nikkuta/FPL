@@ -1,0 +1,360 @@
+"""FastAPI interface layer, SSE streaming, concurrency lock & cost rate limiter (Task 5)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from collections import defaultdict, deque
+from datetime import date
+from pathlib import Path
+from typing import Any, AsyncIterator, Awaitable, Callable
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from backend.agent import AgentOutputPayload, LLMClient, TraceStep, run_decision_agent
+from backend.fpl_client import FPLClientError, fetch_team_snapshot
+from backend.models import SnapshotBundle
+from backend.storage import (
+    LiveFetcher,
+    SQLiteStorage,
+    StorageError,
+    UserAction,
+    apply_calibration,
+    auto_review_pending_runs,
+    compute_post_gw_review,
+    fetch_gw_live_scores,
+)
+
+FRONTEND_INDEX = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
+
+SnapshotFetcher = Callable[..., Awaitable[SnapshotBundle]]
+LLMClientFactory = Callable[[], LLMClient | None]
+
+
+class TokenCostLimiter:
+    """In-memory cost guard: daily global cap + per-IP sliding-window limit."""
+
+    def __init__(self, max_daily_runs: int = 50, max_per_ip_per_minute: int = 5) -> None:
+        self.max_daily_runs = max_daily_runs
+        self.max_per_ip_per_minute = max_per_ip_per_minute
+        self._current_date = date.today()
+        self._daily_count = 0
+        self._ip_timestamps: dict[str, deque[float]] = defaultdict(deque)
+
+    def check_and_record(self, client_ip: str) -> None:
+        today = date.today()
+        if today != self._current_date:
+            self._current_date = today
+            self._daily_count = 0
+
+        if self._daily_count >= self.max_daily_runs:
+            raise HTTPException(
+                status_code=429,
+                detail="今日 AI 推演演示额度已用完，请明天再试。",
+            )
+
+        now = time.monotonic()
+        dq = self._ip_timestamps[client_ip]
+        while dq and now - dq[0] > 60.0:
+            dq.popleft()
+        if len(dq) >= self.max_per_ip_per_minute:
+            raise HTTPException(
+                status_code=429,
+                detail="操作过于频繁，请 1 分钟后再试。",
+            )
+
+        dq.append(now)
+        self._daily_count += 1
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+
+
+class SnapshotRequest(BaseModel):
+    team_id_or_url: str | int = ""
+    demo: bool = False
+
+
+class CalibrateRequest(BaseModel):
+    team_id: int
+    calibrated_ft: int | None = Field(default=None, ge=1, le=5)
+    selling_price_overrides: dict[int, float] | None = None
+
+
+class AgentRunRequest(BaseModel):
+    team_id: int
+    demo: bool = False
+    user_constraints: str = ""
+    pasted_news: str = ""
+    previous_run_id: str | None = None
+
+
+class ConfirmDecisionRequest(BaseModel):
+    run_id: str
+    user_action: UserAction
+
+
+class ReviewRequest(BaseModel):
+    run_id: str
+    manual_actual_points: int | None = None
+    bad_case_tag: str | None = None
+
+
+def _format_sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def create_app(
+    *,
+    storage: SQLiteStorage | None = None,
+    snapshot_fetcher: SnapshotFetcher | None = None,
+    llm_client_factory: LLMClientFactory | None = None,
+    live_fetcher: LiveFetcher | None = None,
+    max_daily_runs: int | None = None,
+    max_runs_per_ip_per_minute: int | None = None,
+) -> FastAPI:
+    app = FastAPI(title="One Move FPL Decision Agent")
+
+    db = storage or SQLiteStorage(os.getenv("DB_PATH", "data/onemove.db"))
+    fetch_snap = snapshot_fetcher or fetch_team_snapshot
+    fetch_live = live_fetcher or fetch_gw_live_scores
+    get_llm = llm_client_factory or (lambda: None)
+
+    daily_cap = (
+        max_daily_runs
+        if max_daily_runs is not None
+        else int(os.getenv("MAX_DAILY_AGENT_RUNS", "50"))
+    )
+    ip_cap = (
+        max_runs_per_ip_per_minute
+        if max_runs_per_ip_per_minute is not None
+        else int(os.getenv("MAX_RUNS_PER_IP_PER_MINUTE", "5"))
+    )
+    limiter = TokenCostLimiter(max_daily_runs=daily_cap, max_per_ip_per_minute=ip_cap)
+
+    bundle_cache: dict[int, SnapshotBundle] = {}
+    active_team_locks: set[int] = set()
+
+    # Expose state for test inspection if needed
+    app.state.storage = db
+    app.state.active_team_locks = active_team_locks
+    app.state.bundle_cache = bundle_cache
+    app.state.limiter = limiter
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/")
+    async def index() -> Any:
+        if FRONTEND_INDEX.exists():
+            return FileResponse(FRONTEND_INDEX)
+        return JSONResponse({"service": "One Move FPL API", "status": "ok"})
+
+    @app.post("/api/snapshot")
+    async def api_snapshot(req: SnapshotRequest) -> dict[str, Any]:
+        try:
+            bundle = await fetch_snap(req.team_id_or_url, demo=req.demo)
+        except FPLClientError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        cal = db.get_calibration(bundle.snapshot.team_id)
+        calibrated_snap = apply_calibration(bundle.snapshot, cal)
+        calibrated_bundle = SnapshotBundle(snapshot=calibrated_snap, universe=bundle.universe)
+        bundle_cache[calibrated_snap.team_id] = calibrated_bundle
+
+        # Lazy auto-review of previous unfinished/unreviewed GWs (0 LLM Tokens)
+        new_reviews = []
+        try:
+            new_reviews = await auto_review_pending_runs(
+                db, calibrated_snap.team_id, live_fetcher=fetch_live, limit=2
+            )
+        except FPLClientError:
+            # Auto-review failure must not block the snapshot首屏
+            new_reviews = []
+
+        history_runs = db.list_decision_runs(calibrated_snap.team_id, limit=10)
+        history_items = []
+        for r in history_runs:
+            rev = db.get_review(r.run_id)
+            history_items.append(
+                {
+                    "run_id": r.run_id,
+                    "gw": r.gw,
+                    "user_action": r.user_action,
+                    "created_at": r.created_at,
+                    "headline": (
+                        r.recommendation.primary_move.headline
+                        if r.recommendation and r.recommendation.primary_move
+                        else "约束冲突"
+                    ),
+                    "review": rev.model_dump() if rev else None,
+                }
+            )
+
+        return {
+            "snapshot": calibrated_snap.model_dump(),
+            "new_reviews": [rv.model_dump() for rv in new_reviews],
+            "history": history_items,
+        }
+
+    @app.post("/api/calibrate")
+    async def api_calibrate(req: CalibrateRequest) -> dict[str, Any]:
+        cal = db.save_calibration(
+            req.team_id,
+            calibrated_ft=req.calibrated_ft,
+            selling_price_overrides=req.selling_price_overrides,
+        )
+        cached = bundle_cache.get(req.team_id)
+        if cached is not None:
+            updated_snap = apply_calibration(cached.snapshot, cal)
+            bundle_cache[req.team_id] = SnapshotBundle(
+                snapshot=updated_snap, universe=cached.universe
+            )
+            return {"calibration": cal.model_dump(), "snapshot": updated_snap.model_dump()}
+        return {"calibration": cal.model_dump(), "snapshot": None}
+
+    @app.post("/api/agent/run")
+    async def api_agent_run(req: AgentRunRequest, request: Request) -> StreamingResponse:
+        # 1. Token cost rate-limit guard
+        client_ip = request.client.host if request.client else "unknown"
+        limiter.check_and_record(client_ip)
+
+        # 2. Per-team concurrency lock
+        if req.team_id in active_team_locks:
+            raise HTTPException(status_code=409, detail="该球队正在推演中，请勿重复提交。")
+        active_team_locks.add(req.team_id)
+
+        try:
+            bundle = bundle_cache.get(req.team_id)
+            if bundle is None:
+                bundle = await fetch_snap(req.team_id, demo=req.demo)
+            cal = db.get_calibration(req.team_id)
+            calibrated_snap = apply_calibration(bundle.snapshot, cal)
+            bundle = SnapshotBundle(snapshot=calibrated_snap, universe=bundle.universe)
+            bundle_cache[req.team_id] = bundle
+
+            prev_rec: AgentOutputPayload | None = None
+            if req.previous_run_id:
+                try:
+                    prev_run = db.get_decision_run(req.previous_run_id)
+                    prev_rec = prev_run.recommendation
+                except StorageError:
+                    prev_rec = None
+        except FPLClientError as exc:
+            active_team_locks.discard(req.team_id)
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        except Exception:
+            active_team_locks.discard(req.team_id)
+            raise
+
+        async def event_stream() -> AsyncIterator[str]:
+            queue: asyncio.Queue[TraceStep | None] = asyncio.Queue()
+
+            async def on_event(step: TraceStep) -> None:
+                await queue.put(step)
+
+            async def _run() -> Any:
+                try:
+                    return await run_decision_agent(
+                        bundle,
+                        llm_client=get_llm(),
+                        user_constraints=req.user_constraints,
+                        pasted_news=req.pasted_news,
+                        previous_recommendation=prev_rec,
+                        on_event=on_event,
+                    )
+                finally:
+                    await queue.put(None)
+
+            task = asyncio.create_task(_run())
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield _format_sse("step", item.model_dump())
+
+                result = await task
+                if result.status == "error":
+                    yield _format_sse(
+                        "error",
+                        {
+                            "status": "error",
+                            "error_message": result.error_message or "AI 推理异常，请重试。",
+                            "reasoning_trace": [s.model_dump() for s in result.reasoning_trace],
+                        },
+                    )
+                else:
+                    run_id = str(uuid.uuid4())
+                    db.save_decision_run(
+                        run_id,
+                        bundle.snapshot,
+                        result,
+                        user_constraints=req.user_constraints,
+                        pasted_news=req.pasted_news,
+                    )
+                    yield _format_sse(
+                        "final",
+                        {
+                            "run_id": run_id,
+                            "status": result.status,
+                            "recommendation": (
+                                result.recommendation.model_dump()
+                                if result.recommendation
+                                else None
+                            ),
+                            "validated_move_detail": result.validated_move_detail,
+                            "reasoning_trace": [s.model_dump() for s in result.reasoning_trace],
+                        },
+                    )
+            finally:
+                active_team_locks.discard(req.team_id)
+                if not task.done():
+                    task.cancel()
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    @app.post("/api/decision/confirm")
+    async def api_decision_confirm(req: ConfirmDecisionRequest) -> dict[str, Any]:
+        try:
+            updated = db.update_user_action(req.run_id, req.user_action)
+        except StorageError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        return {"run_id": updated.run_id, "user_action": updated.user_action}
+
+    @app.post("/api/review")
+    async def api_review(req: ReviewRequest) -> dict[str, Any]:
+        try:
+            run = db.get_decision_run(req.run_id)
+            existing = db.get_review(req.run_id)
+            if existing is not None and req.bad_case_tag is not None and req.manual_actual_points is None:
+                updated = db.update_bad_case_tag(req.run_id, req.bad_case_tag)
+                return {"review": updated.model_dump()}
+
+            gw_finished, live_elements = await fetch_live(run.gw)
+            review = compute_post_gw_review(
+                run,
+                live_elements,
+                gw_finished=gw_finished,
+                manual_actual_points=req.manual_actual_points,
+                bad_case_tag=req.bad_case_tag or (existing.bad_case_tag if existing else ""),
+            )
+            db.save_review(review)
+            return {"review": review.model_dump()}
+        except StorageError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        except FPLClientError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    return app
+
+
+app = create_app()

@@ -1,7 +1,7 @@
 # 项目进度与决策记录（Progress & Decisions）
 
 > **当前阶段**：**Phase 1.1（第一条最小垂直闭环）** 进行中  
-> **当前任务**：Task 4 已完成并验证（42/42 单测通过）→ 即将进入 Task 5（FastAPI 接口层与 SSE 流式编排）
+> **当前任务**：Task 5 已完成并验证（47/47 单测通过）→ 即将进入 Task 6（轻量单页工作台前端与端到端联调）
 
 ---
 
@@ -17,7 +17,7 @@
   - [x] **Task 2：5 个确定性工具与硬规则校验器**（`docs/specs/02-deterministic-tools-prd.md`、`backend/tools.py`、`tests/test_tools.py`）
   - [x] **Task 3：原生 Agent 编排循环与确定性护栏**（`docs/specs/03-agent-core-prd.md`、`backend/agent.py`、`tests/test_agent_guardrails.py`）
   - [x] **Task 4：SQLite 持久化与赛后复盘计分**（`docs/specs/04-storage-and-review-prd.md`、`backend/storage.py`、`tests/test_storage.py`）
-  - [ ] **Task 5：FastAPI 接口层与 SSE 流式编排**
+  - [x] **Task 5：FastAPI 接口层与 SSE 流式编排**（`docs/specs/05-fastapi-and-sse-prd.md`、`backend/main.py`、`tests/test_api.py`）
   - [ ] **Task 6：轻量单页工作台前端与端到端联调**
 - [ ] **Phase 1.2 第一阶段验收用例与离线评测基线**：未开始
 
