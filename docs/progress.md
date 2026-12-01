@@ -1,7 +1,7 @@
 # 项目进度与决策记录（Progress & Decisions）
 
-> **当前阶段**：**Phase 1.1（第一条最小垂直闭环）** 进行中  
-> **当前任务**：Task 5 已完成并验证（47/47 单测通过）→ 即将进入 Task 6（轻量单页工作台前端与端到端联调）
+> **当前阶段**：**Phase 1.1（第一条最小垂直闭环）** 已完成 → 即将进入 **Phase 1.2（验收用例与离线评测基线 Evals）**  
+> **当前任务**：Task 6 已完成（全套 47/47 后端与接口测试通过，单页工作台就绪）
 
 ---
 
@@ -12,13 +12,13 @@
 - [x] **Phase 0.1 一页产品定义（v0.3 真 Agent 版）**：`docs/01-product-one-pager.md` 已确认
 - [x] **Phase 0.2 核心用户流程与状态机**：`docs/02-user-flow-and-state-machine.md` 已确认
 - [x] **Phase 0.3 系统架构、确定性/Agent 边界与关键数据对象**：`docs/03-architecture-and-data-model.md` 与 `docs/03-architecture-explained.md` 已确认
-- [ ] **Phase 1.1 最小垂直闭环**：进行中
+- [x] **Phase 1.1 最小垂直闭环**：已完成
   - [x] **Task 1：核心数据契约与 FPL 快照适配器**（`docs/specs/01-snapshot-and-ft-prd.md`、`backend/models.py`、`backend/fpl_client.py`、`tests/test_fpl_client.py`）
   - [x] **Task 2：5 个确定性工具与硬规则校验器**（`docs/specs/02-deterministic-tools-prd.md`、`backend/tools.py`、`tests/test_tools.py`）
   - [x] **Task 3：原生 Agent 编排循环与确定性护栏**（`docs/specs/03-agent-core-prd.md`、`backend/agent.py`、`tests/test_agent_guardrails.py`）
   - [x] **Task 4：SQLite 持久化与赛后复盘计分**（`docs/specs/04-storage-and-review-prd.md`、`backend/storage.py`、`tests/test_storage.py`）
   - [x] **Task 5：FastAPI 接口层与 SSE 流式编排**（`docs/specs/05-fastapi-and-sse-prd.md`、`backend/main.py`、`tests/test_api.py`）
-  - [ ] **Task 6：轻量单页工作台前端与端到端联调**
+  - [x] **Task 6：轻量单页工作台前端与端到端联调**（`docs/specs/06-frontend-workbench-prd.md`、`frontend/index.html`）
 - [ ] **Phase 1.2 第一阶段验收用例与离线评测基线**：未开始
 
 ---

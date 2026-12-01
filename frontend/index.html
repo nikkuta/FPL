@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>One Move — FPL AI 赛前决策工作台</title>
+  <style>
+    :root {
+      --bg: #0b1117;
+      --surface: #131c26;
+      --surface-2: #1a2634;
+      --border: #263547;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #00d084;
+      --accent-dim: rgba(0, 208, 132, 0.14);
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --info: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1360px; margin: 0 auto; padding: 16px; }
+    header {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px;
+      margin-bottom: 14px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand-logo {
+      width: 34px; height: 34px; border-radius: 8px; background: var(--accent); color: #042216;
+      font-weight: 800; display: grid; place-items: center; font-size: 16px;
+    }
+    .brand h1 { margin: 0; font-size: 18px; }
+    .brand span { font-size: 12px; color: var(--muted); }
+    .entry-bar { display: flex; flex-wrap: wrap; gap: 8px; flex: 1; max-width: 680px; justify-content: flex-end; }
+    input[type="text"], input[type="number"], textarea, select {
+      background: var(--bg); border: 1px solid var(--border); color: var(--text);
+      border-radius: 8px; padding: 9px 12px; font-size: 14px; outline: none;
+    }
+    input:focus, textarea:focus { border-color: var(--accent); }
+    .entry-bar input { flex: 1; min-width: 220px; }
+    button {
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      border-radius: 8px; padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: var(--accent); color: #042216; border-color: var(--accent); }
+    button.primary:hover:not(:disabled) { filter: brightness(1.08); color: #042216; }
+    button.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+
+    .banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.4);
+      border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; font-size: 13px;
+    }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+    .grid { display: grid; grid-template-columns: 1.05fr 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+      margin-bottom: 14px;
+    }
+    .card-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+    .card-title { font-size: 15px; font-weight: 700; margin: 0; }
+    .muted { color: var(--muted); font-size: 12px; }
+
+    .ledger { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+    @media (max-width: 600px) { .ledger { grid-template-columns: repeat(2, 1fr); } }
+    .stat-box { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+    .stat-label { font-size: 11px; color: var(--muted); }
+    .stat-val { font-size: 18px; font-weight: 700; margin-top: 2px; }
+
+    .badge {
+      display: inline-block; padding: 2px 6px; border-radius: 5px; font-size: 11px; font-weight: 600;
+      background: var(--surface-2); border: 1px solid var(--border);
+    }
+    .badge.c { background: rgba(0, 208, 132, 0.2); border-color: var(--accent); color: var(--accent); }
+    .badge.est { background: rgba(245, 158, 11, 0.16); border-color: var(--warn); color: var(--warn); }
+    .badge.inj { background: rgba(239, 68, 68, 0.18); border-color: var(--danger); color: #fca5a5; }
+
+    .fdr { display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 11px; margin-right: 3px; font-weight: 600; }
+    .fdr-1, .fdr-2 { background: #065f46; color: #d1fae5; }
+    .fdr-3 { background: #334155; color: #e2e8f0; }
+    .fdr-4 { background: #9a3412; color: #ffedd5; }
+    .fdr-5 { background: #7f1d1d; color: #fee2e2; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; }
+    tr.bench-row { opacity: 0.72; }
+
+    .squad-list { display: flex; flex-direction: column; gap: 8px; }
+    .player-item {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px;
+      font-size: 13px;
+    }
+    .player-item.bench { opacity: 0.78; border-style: dashed; }
+
+    .step-log {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; font-size: 12px; max-height: 180px; overflow-y: auto; margin-bottom: 12px;
+    }
+    .step-item { padding: 3px 0; color: var(--muted); }
+    .step-item strong { color: var(--text); }
+
+    .rec-box {
+      background: linear-gradient(135deg, rgba(0, 208, 132, 0.10), rgba(19, 28, 38, 0.95));
+      border: 1px solid var(--accent); border-radius: 10px; padding: 14px; margin-bottom: 12px;
+    }
+    .rec-headline { font-size: 17px; font-weight: 700; margin: 0 0 8px; color: var(--accent); }
+    .alert-conflict {
+      background: rgba(245, 158, 11, 0.14); border: 1px solid var(--warn);
+      border-radius: 10px; padding: 12px; margin-bottom: 12px; font-size: 13px;
+    }
+    .alert-error {
+      background: rgba(239, 68, 68, 0.14); border: 1px solid var(--danger);
+      border-radius: 10px; padding: 12px; margin-bottom: 12px; font-size: 13px;
+    }
+
+    .quick-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+    .chip-btn {
+      font-size: 12px; padding: 5px 10px; border-radius: 999px;
+      background: var(--surface-2); border: 1px solid var(--border); color: var(--text);
+    }
+    .chip-btn:hover:not(:disabled) { border-color: var(--info); color: var(--info); }
+
+    .hitl-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+    .hidden { display: none !important; }
+    details summary { cursor: pointer; font-size: 13px; color: var(--info); font-weight: 600; margin: 8px 0; }
+    .cal-drawer { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 12px; }
+
+    /* Pitch View (足球场阵型图) */
+    .pitch {
+      position: relative;
+      background: repeating-linear-gradient(
+        180deg,
+        #0d5c37 0px, #0d5c37 38px,
+        #0f683e 38px, #0f683e 76px
+      );
+      border: 2px solid rgba(255, 255, 255, 0.28);
+      border-radius: 12px;
+      padding: 14px 10px;
+      display: flex; flex-direction: column; gap: 12px;
+      overflow: hidden;
+    }
+    .pitch::before {
+      content: ""; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      width: 84px; height: 84px; border-radius: 50%; border: 1.5px solid rgba(255,255,255,0.2); pointer-events: none;
+    }
+    .pitch-row {
+      position: relative; z-index: 1;
+      display: flex; justify-content: center; gap: 8px; flex-wrap: wrap;
+    }
+    .pitch-card {
+      width: 96px; background: rgba(11, 17, 23, 0.88); border: 1px solid rgba(255,255,255,0.22);
+      border-radius: 8px; padding: 6px 5px; text-align: center; font-size: 11px;
+      box-shadow: 0 3px 8px rgba(0,0,0,0.35);
+    }
+    .pitch-card.inj-card { border-color: var(--danger); background: rgba(60, 16, 20, 0.9); }
+    .pitch-kit {
+      display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px;
+      background: rgba(0, 208, 132, 0.2); color: var(--accent); margin-bottom: 3px;
+    }
+    .pitch-name { font-weight: 700; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pitch-meta { color: var(--muted); font-size: 10.5px; margin-top: 2px; }
+    .bench-strip {
+      margin-top: 10px; background: var(--surface-2); border: 1px dashed var(--border);
+      border-radius: 10px; padding: 10px;
+    }
+    .bench-strip-title { font-size: 11px; color: var(--muted); margin-bottom: 8px; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="brand-logo">1M</div>
+        <div>
+          <h1>One Move <span class="badge">FPL Agent</span></h1>
+          <span>受控真 Agent 赛前决策工作台 · 绝不自动提交官网</span>
+        </div>
+      </div>
+      <div class="entry-bar">
+        <input id="teamInput" type="text" placeholder="输入公开 Team ID 或官网链接（如 123456）" />
+        <button id="loadBtn" class="primary" onclick="loadTeam(false)">载入我的球队</button>
+        <button id="demoBtn" onclick="loadTeam(true)">体验演示样例</button>
+      </div>
+    </header>
+
+    <div id="autoReviewBanner" class="banner hidden">
+      <div id="autoReviewText"></div>
+      <button onclick="document.getElementById('autoReviewBanner').classList.add('hidden')">关闭</button>
+    </div>
+
+    <div id="globalError" class="alert-error hidden"></div>
+
+    <div class="tabs">
+      <button id="tabWorkBtn" class="active" onclick="switchTab('work')">本周决策工作台</button>
+      <button id="tabHistBtn" onclick="switchTab('history')">历史记录与赛后复盘</button>
+    </div>
+
+    <!-- Tab 1: Workbench -->
+    <div id="workTab" class="grid">
+      <!-- Left: Snapshot & Calibration -->
+      <div>
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title" id="teamTitle">请先载入球队或点击“体验演示样例”</h2>
+              <div class="muted" id="teamSubtitle">0.5 秒先出事实快照，右栏实时推演</div>
+            </div>
+            <button id="toggleCalBtn" class="hidden" onclick="toggleCalibration()">校准 FT/卖出价</button>
+          </div>
+
+          <div id="ledgerBox" class="ledger hidden">
+            <div class="stat-box"><div class="stat-label">目标轮次</div><div class="stat-val" id="statGw">-</div></div>
+            <div class="stat-box"><div class="stat-label">银行余额</div><div class="stat-val" id="statBank">-</div></div>
+            <div class="stat-box"><div class="stat-label">可用 FT</div><div class="stat-val" id="statFt">-</div></div>
+            <div class="stat-box"><div class="stat-label">可用芯片</div><div class="stat-val" id="statChips" style="font-size:13px;">-</div></div>
+          </div>
+
+          <div id="calDrawer" class="cal-drawer hidden">
+            <div style="font-weight:600; font-size:13px; margin-bottom:8px;">手动校准（覆盖公开 API 估算误差）</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:8px;">
+              <label class="muted">可用 FT (1~5):</label>
+              <input id="calFtInput" type="number" min="1" max="5" style="width:70px;" />
+              <label class="muted">球员ID:</label>
+              <input id="calPidInput" type="number" placeholder="如 9" style="width:80px;" />
+              <label class="muted">官网卖出价(£m):</label>
+              <input id="calPriceInput" type="number" step="0.1" placeholder="12.6" style="width:90px;" />
+              <button class="primary" onclick="submitCalibration()">保存并重算</button>
+            </div>
+          </div>
+
+          <div id="squadHeader" class="card-header hidden" style="margin-top:6px;">
+            <span class="muted">15 人阵容（标 <span class="badge est">估算</span> 可手动校准）</span>
+            <div style="display:flex; gap:4px;">
+              <button id="viewPitchBtn" class="active" onclick="setSquadView('pitch')">⚽ 球场阵型</button>
+              <button id="viewListBtn" onclick="setSquadView('list')">📋 列表明细</button>
+            </div>
+          </div>
+
+          <div id="squadContainer"></div>
+        </div>
+      </div>
+
+      <!-- Right: Agent Decision & What-if -->
+      <div>
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Agent 决策区（One Move）</h2>
+            <button id="rerunBtn" class="hidden" onclick="runAgent()">重新推演</button>
+          </div>
+
+          <div id="stepLog" class="step-log hidden"></div>
+          <div id="conflictBox" class="alert-conflict hidden"></div>
+          <div id="agentErrorBox" class="alert-error hidden"></div>
+          <div id="recContainer">
+            <div class="muted">载入球队后，Agent 将自动进行体检并给出唯一收敛建议。</div>
+          </div>
+
+          <!-- Quick Prompts + What-if Input -->
+          <div id="whatIfSection" class="hidden" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+            <div class="muted" style="margin-bottom:6px;">快捷追问（参考 FPL Pulse）：</div>
+            <div class="quick-chips">
+              <button class="chip-btn" onclick="quickAsk('请评估本周谁当队长最稳，并说明副队长选择。')">⚽ 谁当队长最稳？</button>
+              <button class="chip-btn" onclick="quickAsk('请重点算一下本周“完全不动”或仅调首发值不值，是否值得花 FT？')">🛡️ 算一下“不动”值不值</button>
+              <button class="chip-btn" onclick="quickAsk('在不额外扣 -4 罚分的前提下，当前最值得买谁？')">💰 不扣分能换谁？</button>
+              <button class="chip-btn" onclick="quickAsk('在不买人的前提下，帮我排一套最强首发 11 人和替补顺位。')">🔄 帮我排最强替补顺位</button>
+            </div>
+            <div style="display:flex; gap:8px; margin-bottom:8px;">
+              <input id="constraintInput" type="text" style="flex:1;" placeholder="输入 What-if 约束（如：留着萨拉赫，下周攒钱买哈兰德）" />
+              <button id="askBtn" class="primary" onclick="runAgent(true)">带约束重算</button>
+            </div>
+            <details>
+              <summary>+ 粘贴赛前突发新闻 / 主帅发布会文本（可选）</summary>
+              <textarea id="newsInput" rows="3" style="width:100%;" placeholder="例如：主帅在赛前发布会表示某核心球员训练轻微拉伤，本周可能轮休..."></textarea>
+            </details>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: History & Post-GW Review -->
+    <div id="historyTab" class="card hidden">
+      <div class="card-header">
+        <h2 class="card-title">历史决策记录与赛后复盘</h2>
+        <span class="muted">0 Token 确定性对比“实际采纳” vs “本周不动”</span>
+      </div>
+      <div id="historyContainer"><div class="muted">载入球队后显示历史记录。</div></div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      teamId: null,
+      demo: false,
+      snapshot: null,
+      squadView: 'pitch', // 'pitch' | 'list'
+      lastRunId: null,
+      lastFinalData: null,
+      isRunning: false,
+    };
+
+    function switchTab(tab) {
+      document.getElementById('workTab').classList.toggle('hidden', tab !== 'work');
+      document.getElementById('historyTab').classList.toggle('hidden', tab !== 'history');
+      document.getElementById('tabWorkBtn').classList.toggle('active', tab === 'work');
+      document.getElementById('tabHistBtn').classList.toggle('active', tab === 'history');
+    }
+
+    function setSquadView(mode) {
+      state.squadView = mode;
+      document.getElementById('viewPitchBtn').classList.toggle('active', mode === 'pitch');
+      document.getElementById('viewListBtn').classList.toggle('active', mode === 'list');
+      if (state.snapshot) renderSquad(state.snapshot);
+    }
+
+    function toggleCalibration() {
+      document.getElementById('calDrawer').classList.toggle('hidden');
+    }
+
+    function showGlobalError(msg, retryDemo) {
+      const el = document.getElementById('globalError');
+      if (!msg) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+      el.classList.remove('hidden');
+      el.innerHTML = `<span>${msg}</span> <button style="margin-left:10px;" onclick="loadTeam(${retryDemo})">重试</button>`;
+    }
+
+    async function loadTeam(isDemo) {
+      showGlobalError('');
+      const inputVal = document.getElementById('teamInput').value.trim();
+      state.demo = isDemo;
+
+      document.getElementById('loadBtn').disabled = true;
+      document.getElementById('demoBtn').disabled = true;
+
+      try {
+        const resp = await fetch('/api/snapshot', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ team_id_or_url: inputVal, demo: isDemo }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          showGlobalError(data.detail || '载入球队失败，请重试。', isDemo);
+          return;
+        }
+        state.snapshot = data.snapshot;
+        state.teamId = data.snapshot.team_id;
+        state.lastRunId = null;
+        state.lastFinalData = null;
+
+        renderSnapshot(data.snapshot);
+        renderAutoReviewBanner(data.new_reviews || []);
+        renderHistory(data.history || []);
+        document.getElementById('whatIfSection').classList.remove('hidden');
+        document.getElementById('rerunBtn').classList.remove('hidden');
+
+        // Trigger Stage 2 Agent SSE
+        runAgent(false);
+      } catch (err) {
+        showGlobalError('网络请求异常，请检查服务是否运行后重试。', isDemo);
+      } finally {
+        document.getElementById('loadBtn').disabled = false;
+        document.getElementById('demoBtn').disabled = false;
+      }
+    }
+
+    function renderAutoReviewBanner(reviews) {
+      const box = document.getElementById('autoReviewBanner');
+      if (!reviews.length) { box.classList.add('hidden'); return; }
+      const r = reviews[0];
+      const sign = r.delta >= 0 ? `+${r.delta}` : `${r.delta}`;
+      document.getElementById('autoReviewText').innerHTML =
+        `📊 <strong>上轮 GW${r.gw} 自动复盘已出炉：</strong> 采纳方案 <strong>${r.actual_points} 分</strong> vs 若本周不动 <strong>${r.hold_baseline_points} 分</strong>（盈亏差 <strong>${sign} 分</strong>）`;
+      box.classList.remove('hidden');
+    }
+
+    function renderSnapshot(snap) {
+      document.getElementById('teamTitle').textContent = `${snap.team_name} (ID: ${snap.team_id})`;
+      document.getElementById('teamSubtitle').textContent = `基于 GW${snap.picks_gw} 阵容 · 建队于 GW${snap.started_event}`;
+      document.getElementById('toggleCalBtn').classList.remove('hidden');
+      document.getElementById('ledgerBox').classList.remove('hidden');
+      document.getElementById('squadHeader').classList.remove('hidden');
+
+      document.getElementById('statGw').textContent = `GW${snap.gw}`;
+      document.getElementById('statBank').textContent = `£${snap.bank.toFixed(1)}m`;
+      document.getElementById('statFt').innerHTML = `${snap.free_transfers} ${snap.ft_is_calibrated ? '<span class="badge c">已校准</span>' : ''}`;
+      document.getElementById('statChips').textContent = snap.available_chips.join(', ') || '无';
+      document.getElementById('calFtInput').value = snap.free_transfers;
+
+      renderSquad(snap);
+    }
+
+    function fdrPills(arr) {
+      return (arr || []).map(item => {
+        const m = item.match(/,(\d+)\)/);
+        const lvl = m ? m[1] : '3';
+        return `<span class="fdr fdr-${lvl}">${item}</span>`;
+      }).join('');
+    }
+
+    function statusBadge(p) {
+      if (p.status === 'a') return '<span style="color:var(--accent);">● 可用</span>';
+      return `<span class="badge inj" title="${p.news || ''}">${p.status.toUpperCase()} ${p.chance_of_playing ?? 0}%</span>`;
+    }
+
+    function renderSquad(snap) {
+      const container = document.getElementById('squadContainer');
+      const sorted = [...snap.players].sort((a, b) => (a.is_starter === b.is_starter ? a.bench_order - b.bench_order : a.is_starter ? -1 : 1));
+      const starters = sorted.filter(p => p.is_starter);
+      const bench = sorted.filter(p => !p.is_starter);
+
+      if (state.squadView === 'pitch') {
+        const pitchCard = (p) => {
+          const nextFix = (p.next_3_fdr && p.next_3_fdr[0]) ? p.next_3_fdr[0] : '-';
+          const m = nextFix.match(/,(\d+)\)/);
+          const lvl = m ? m[1] : '3';
+          return `
+            <div class="pitch-card ${p.status !== 'a' ? 'inj-card' : ''}" title="${p.news || ''}">
+              <div class="pitch-kit">${p.team} · ${p.pos}</div>
+              ${p.is_captain ? '<span class="badge c">C</span>' : ''}
+              ${p.is_vice_captain ? '<span class="badge">VC</span>' : ''}
+              <div class="pitch-name">${p.name}</div>
+              <div class="pitch-meta">£${p.selling_price.toFixed(1)}m ${p.price_is_estimated ? '<span style="color:var(--warn)">*</span>' : ''}</div>
+              <div style="margin-top:4px;"><span class="fdr fdr-${lvl}">${nextFix}</span></div>
+            </div>`;
+        };
+        const rows = ['GKP', 'DEF', 'MID', 'FWD'].map(pos => {
+          const line = starters.filter(p => p.pos === pos);
+          return `<div class="pitch-row">${line.map(pitchCard).join('')}</div>`;
+        }).join('');
+
+        container.innerHTML = `
+          <div class="pitch">${rows}</div>
+          <div class="bench-strip">
+            <div class="bench-strip-title">替补席（按自动替补顺位 1~4）</div>
+            <div class="pitch-row">${bench.map(pitchCard).join('')}</div>
+          </div>`;
+      } else {
+        const rows = sorted.map(p => `
+          <tr class="${p.is_starter ? '' : 'bench-row'}">
+            <td><span class="badge">${p.pos}</span></td>
+            <td>
+              <strong>${p.name}</strong> <span class="muted">${p.team}</span>
+              ${p.is_captain ? '<span class="badge c">C</span>' : ''}
+              ${p.is_vice_captain ? '<span class="badge">VC</span>' : ''}
+              ${!p.is_starter ? `<span class="muted">替${p.bench_order}</span>` : ''}
+            </td>
+            <td>£${p.selling_price.toFixed(1)}m ${p.price_is_estimated ? '<span class="badge est">估算</span>' : ''}</td>
+            <td>${statusBadge(p)}</td>
+            <td>${p.form} / ${p.ppg}</td>
+            <td>${fdrPills(p.next_3_fdr)}</td>
+          </tr>`).join('');
+        container.innerHTML = `
+          <table>
+            <thead><tr><th>位置</th><th>球员</th><th>卖出价</th><th>状态</th><th>近况/场均</th><th>未来3轮</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>`;
+      }
+    }
+
+    async function submitCalibration() {
+      if (!state.teamId) return;
+      const ft = parseInt(document.getElementById('calFtInput').value, 10);
+      const pid = parseInt(document.getElementById('calPidInput').value, 10);
+      const price = parseFloat(document.getElementById('calPriceInput').value);
+      const body = { team_id: state.teamId, calibrated_ft: isNaN(ft) ? null : ft };
+      if (!isNaN(pid) && !isNaN(price)) body.selling_price_overrides = { [pid]: price };
+
+      const resp = await fetch('/api/calibrate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      });
+      const data = await resp.json();
+      if (resp.ok && data.snapshot) {
+        state.snapshot = data.snapshot;
+        renderSnapshot(data.snapshot);
+        document.getElementById('calDrawer').classList.add('hidden');
+        runAgent(false);
+      }
+    }
+
+    function quickAsk(text) {
+      document.getElementById('constraintInput').value = text;
+      runAgent(true);
+    }
+
+    function setRunning(flag) {
+      state.isRunning = flag;
+      ['rerunBtn', 'askBtn', 'loadBtn', 'demoBtn'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = flag;
+      });
+    }
+
+    async function runAgent(isFollowUp = false) {
+      if (!state.teamId || state.isRunning) return;
+      setRunning(true);
+
+      const stepLog = document.getElementById('stepLog');
+      const conflictBox = document.getElementById('conflictBox');
+      const errBox = document.getElementById('agentErrorBox');
+      stepLog.classList.remove('hidden');
+      stepLog.innerHTML = '<div class="step-item">🚀 正在连接 Agent 决策大脑...</div>';
+      conflictBox.classList.add('hidden');
+      errBox.classList.add('hidden');
+
+      const constraints = isFollowUp ? document.getElementById('constraintInput').value.trim() : '';
+      const news = document.getElementById('newsInput').value.trim();
+
+      try {
+        const resp = await fetch('/api/agent/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            team_id: state.teamId,
+            demo: state.demo,
+            user_constraints: constraints,
+            pasted_news: news,
+            previous_run_id: isFollowUp ? state.lastRunId : null,
+          }),
+        });
+
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          errBox.classList.remove('hidden');
+          errBox.innerHTML = `${errData.detail || '请求被拒绝，请稍后重试。'} <button style="margin-left:8px;" onclick="runAgent(${isFollowUp})">重试</button>`;
+          return;
+        }
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split('\n\n');
+          buffer = parts.pop() || '';
+          for (const part of parts) handleSseBlock(part, isFollowUp);
+        }
+      } catch (err) {
+        errBox.classList.remove('hidden');
+        errBox.innerHTML = `推演流连接中断，请重试。 <button style="margin-left:8px;" onclick="runAgent(${isFollowUp})">重试</button>`;
+      } finally {
+        setRunning(false);
+      }
+    }
+
+    function handleSseBlock(block, isFollowUp) {
+      let ev = 'message';
+      let dataStr = '{}';
+      for (const line of block.split('\n')) {
+        if (line.startsWith('event: ')) ev = line.slice(7).trim();
+        else if (line.startsWith('data: ')) dataStr = line.slice(6).trim();
+      }
+      const data = JSON.parse(dataStr);
+      const stepLog = document.getElementById('stepLog');
+
+      if (ev === 'step') {
+        const div = document.createElement('div');
+        div.className = 'step-item';
+        div.innerHTML = `<strong>[Step ${data.step}]</strong> ${data.message}`;
+        stepLog.appendChild(div);
+        stepLog.scrollTop = stepLog.scrollHeight;
+      } else if (ev === 'error') {
+        const errBox = document.getElementById('agentErrorBox');
+        errBox.classList.remove('hidden');
+        errBox.innerHTML = `${data.error_message} <button style="margin-left:8px;" onclick="runAgent(${isFollowUp})">重试</button>`;
+      } else if (ev === 'final') {
+        if (data.status === 'conflict') {
+          const c = data.recommendation?.conflict_info || {};
+          const conflictBox = document.getElementById('conflictBox');
+          conflictBox.classList.remove('hidden');
+          conflictBox.innerHTML = `
+            <strong>⚠️ 约束冲突，已为你保留上一版合法建议：</strong><br/>
+            ${c.conflict_reason || '约束条件互相冲突，无法生成合法方案。'}
+            <ul style="margin:6px 0 0 18px;">${(c.relax_suggestions || []).map(s => `<li>${s}</li>`).join('')}</ul>`;
+          return;
+        }
+        state.lastRunId = data.run_id;
+        state.lastFinalData = data;
+        renderRecommendation(data);
+      }
+    }
+
+    function renderRecommendation(data) {
+      const rec = data.recommendation;
+      const pm = rec.primary_move;
+      const traceHtml = (data.reasoning_trace || []).map(s =>
+        `<div class="step-item"><strong>[${s.event_type}]</strong> ${s.message} ${s.arguments ? `<code>${JSON.stringify(s.arguments)}</code>` : ''}</div>`
+      ).join('');
+      const altsHtml = (rec.alternatives || []).map(a =>
+        `<div style="background:var(--surface-2); border:1px solid var(--border); border-radius:8px; padding:10px; margin-top:6px; font-size:13px;">
+          <strong>备选 (${a.action_type})：</strong>${a.summary}<br/><span class="muted">不选原因：${a.why_not_primary}</span>
+        </div>`
+      ).join('');
+
+      document.getElementById('recContainer').innerHTML = `
+        <div class="rec-box">
+          <div class="rec-headline">${pm.headline}</div>
+          <div style="display:flex; gap:14px; flex-wrap:wrap; font-size:13px; margin-bottom:8px;">
+            <span>动作: <strong>${pm.action_type}</strong></span>
+            <span>剩余额: <strong>£${pm.new_bank.toFixed(1)}m</strong></span>
+            <span>剩 FT: <strong>${pm.remaining_ft}</strong></span>
+            <span>扣分: <strong>-${pm.hit_points}</strong></span>
+            <span>队长: <strong>${pm.captain_name}</strong> (副: ${pm.vice_captain_name})</span>
+          </div>
+          <p style="margin:6px 0; font-size:13.5px;">${pm.reason_summary}</p>
+          <ul style="margin:6px 0 0 18px; font-size:12.5px; color:var(--muted);">
+            ${(rec.diagnosis || []).map(d => `<li>${d}</li>`).join('')}
+          </ul>
+          <details>
+            <summary>View Reasoning（查看完整工具调用与自修正轨迹）</summary>
+            <div class="step-log" style="max-height:220px;">${traceHtml}</div>
+          </details>
+          <div class="hitl-bar">
+            <button class="primary" onclick="confirmDecision('adopted_move')">我已采纳并去官网操作</button>
+            <button onclick="confirmDecision('adopted_hold')">本周决定不动</button>
+            <button onclick="confirmDecision('ignored')">暂不采纳</button>
+            <span id="confirmMsg" class="muted" style="align-self:center;"></span>
+          </div>
+        </div>
+        ${altsHtml}
+      `;
+    }
+
+    async function confirmDecision(action) {
+      if (!state.lastRunId) return;
+      const resp = await fetch('/api/decision/confirm', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ run_id: state.lastRunId, user_action: action }),
+      });
+      if (resp.ok) {
+        document.getElementById('confirmMsg').textContent = `✅ 已记录（${action}），请前往 FPL 官网手动执行`;
+      }
+    }
+
+    function renderHistory(items) {
+      const box = document.getElementById('historyContainer');
+      if (!items.length) { box.innerHTML = '<div class="muted">暂无历史决策记录。</div>'; return; }
+      box.innerHTML = items.map(item => `
+        <div class="player-item" style="margin-bottom:8px;">
+          <div>
+            <strong>GW${item.gw}</strong> · ${item.headline}
+            <span class="badge">${item.user_action}</span>
+          </div>
+          <div>
+            ${item.review
+              ? `<span class="badge c">实际 ${item.review.actual_points}分 vs 不动 ${item.review.hold_baseline_points}分 (Δ ${item.review.delta >= 0 ? '+' : ''}${item.review.delta})</span>`
+              : `<button onclick="manualReview('${item.run_id}')">立即复盘</button>`}
+          </div>
+        </div>`).join('');
+    }
+
+    async function manualReview(runId) {
+      const resp = await fetch('/api/review', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ run_id: runId }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) { alert(data.detail || '暂不可复盘'); return; }
+      loadTeam(state.demo);
+    }
+  </script>
+</body>
+</html>
