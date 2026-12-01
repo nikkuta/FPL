@@ -107,3 +107,11 @@ flowchart TD
    * 超过单 IP 每分钟上限或全站每日上限 → 被 `429` 成本护栏拦截；
    * 非法 `Team ID` 调用 `/api/snapshot` 返回 `400` 明确错误；
    * 对未完赛轮次调用 `/api/review` 返回 `409` 拦截。
+
+---
+
+## 5. v1.1 实测迭代约定（已确认并落地）
+
+1. **自动加载根目录 `.env`**：服务启动时原生解析项目根目录 `.env`（不引入第三方依赖，仅补充当前进程尚未设置的环境变量），用户一次配置 `DEEPSEEK_API_KEY` 后即可直接启动 `uvicorn`，无需每次手动导出。
+2. **载入快照优先复用本轮记录（0 Token）**：`POST /api/snapshot` 返回体新增 `latest_gw_run`（当前 `team_id` 在本轮 `gw` 最新的一条有效决策，含 `run_id`、`recommendation`、`validated_move_detail`、`reasoning_trace`、`user_action`）。若存在，前端直接恢复展示，不再每次刷新网页自动调 LLM 烧 Token。
+3. **历史复盘按轮次（GW）聚合去重**：`GET /api/history/{team_id}` 及 `/api/snapshot` 中的 `history` 列表按 `gw` 去重，**每轮只展示 1 条代表记录**——优先展示该轮已确认（`adopted_move` / `adopted_hold`）的记录；若该轮均未确认，则仅展示最新 1 条有效记录，避免同轮出现大量重复“待确认”草稿。

@@ -30,7 +30,32 @@ from backend.storage import (
     fetch_gw_live_scores,
 )
 
-FRONTEND_INDEX = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+FRONTEND_INDEX = PROJECT_ROOT / "frontend" / "index.html"
+
+
+def load_dotenv_file(env_path: Path | None = None) -> None:
+    """Load key=value pairs from project root .env without overwriting existing env vars."""
+    path = env_path or (PROJECT_ROOT / ".env")
+    if not path.is_file():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if key:
+                os.environ.setdefault(key, val)
+    except OSError:
+        return
+
+
+load_dotenv_file()
 
 SnapshotFetcher = Callable[..., Awaitable[SnapshotBundle]]
 LLMClientFactory = Callable[[], LLMClient | None]
@@ -158,9 +183,31 @@ def create_app(
         bundle_cache[team_id] = (time.monotonic(), cached_bundle)
 
     def _build_history_items(team_id: int, limit: int = 10) -> list[dict[str, Any]]:
-        history_runs = db.list_decision_runs(team_id, limit=limit)
-        history_items: list[dict[str, Any]] = []
+        history_runs = db.list_decision_runs(team_id, limit=100)
+        by_gw: dict[int, list[Any]] = {}
         for r in history_runs:
+            by_gw.setdefault(r.gw, []).append(r)
+
+        def _pick_representative(runs: list[Any]) -> Any:
+            confirmed = [
+                r for r in runs
+                if r.user_action in ("adopted_move", "adopted_hold")
+                and r.recommendation is not None
+                and r.recommendation.primary_move is not None
+            ]
+            if confirmed:
+                return confirmed[0]
+            valid_runs = [
+                r for r in runs
+                if r.recommendation is not None and r.recommendation.primary_move is not None
+            ]
+            if valid_runs:
+                return valid_runs[0]
+            return runs[0]
+
+        history_items: list[dict[str, Any]] = []
+        for gw in sorted(by_gw.keys(), reverse=True)[:limit]:
+            r = _pick_representative(by_gw[gw])
             rev = db.get_review(r.run_id)
             history_items.append(
                 {
@@ -177,6 +224,26 @@ def create_app(
                 }
             )
         return history_items
+
+    def _get_latest_gw_run(team_id: int, gw: int) -> dict[str, Any] | None:
+        runs = [
+            r for r in db.list_decision_runs(team_id, limit=30)
+            if r.gw == gw
+            and r.recommendation is not None
+            and r.recommendation.primary_move is not None
+        ]
+        if not runs:
+            return None
+        chosen = runs[0]
+        return {
+            "run_id": chosen.run_id,
+            "status": chosen.recommendation.status,
+            "recommendation": chosen.recommendation.model_dump(),
+            "validated_move_detail": chosen.validated_move_detail,
+            "reasoning_trace": [s.model_dump() for s in chosen.reasoning_trace],
+            "user_action": chosen.user_action,
+            "created_at": chosen.created_at,
+        }
 
     # Expose state for test inspection if needed
     app.state.storage = db
@@ -224,6 +291,7 @@ def create_app(
             "snapshot": calibrated_snap.model_dump(),
             "new_reviews": [rv.model_dump() for rv in new_reviews],
             "history": _build_history_items(calibrated_snap.team_id, limit=10),
+            "latest_gw_run": _get_latest_gw_run(calibrated_snap.team_id, calibrated_snap.gw),
         }
 
     @app.post("/api/calibrate")

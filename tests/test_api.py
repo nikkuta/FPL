@@ -243,3 +243,39 @@ def test_invalid_snapshot_400_and_unfinished_review_409(tmp_path: Path) -> None:
     rev_resp = client.post("/api/review", json={"run_id": run_id})
     assert rev_resp.status_code == 409
     assert "尚未全部结束" in rev_resp.json()["detail"]
+
+
+def test_dotenv_loader_and_per_gw_history_dedup_and_latest_run(tmp_path: Path, monkeypatch) -> None:
+    import os
+    from backend.main import load_dotenv_file
+
+    env_file = tmp_path / ".env"
+    env_file.write_text('# comment\nTEST_ONE_MOVE_KEY="secret-123"\n', encoding="utf-8")
+    monkeypatch.delenv("TEST_ONE_MOVE_KEY", raising=False)
+    load_dotenv_file(env_file)
+    assert os.getenv("TEST_ONE_MOVE_KEY") == "secret-123"
+
+    app = _make_test_app(tmp_path)
+    client = TestClient(app)
+
+    # First snapshot has no latest_gw_run yet
+    s1 = client.post("/api/snapshot", json={"team_id_or_url": "", "demo": True}).json()
+    assert s1["latest_gw_run"] is None
+
+    # Run twice in the same GW, confirm the first one
+    ev1 = _parse_sse(client.post("/api/agent/run", json={"team_id": 999001, "demo": True}).text)
+    run_id_1 = ev1[-1][1]["run_id"]
+    client.post("/api/decision/confirm", json={"run_id": run_id_1, "user_action": "adopted_move"})
+
+    ev2 = _parse_sse(client.post("/api/agent/run", json={"team_id": 999001, "demo": True}).text)
+    run_id_2 = ev2[-1][1]["run_id"]
+    assert run_id_2 != run_id_1
+
+    # Second snapshot returns latest_gw_run AND deduplicates history to 1 row per GW (preferring confirmed run_id_1)
+    s2 = client.post("/api/snapshot", json={"team_id_or_url": "", "demo": True}).json()
+    assert s2["latest_gw_run"] is not None
+    assert s2["latest_gw_run"]["run_id"] == run_id_2
+    assert len(s2["history"]) == 1
+    assert s2["history"][0]["run_id"] == run_id_1
+    assert s2["history"][0]["user_action"] == "adopted_move"
+
