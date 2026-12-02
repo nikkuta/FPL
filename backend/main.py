@@ -187,28 +187,16 @@ def create_app(
         history_runs = db.list_decision_runs(team_id, limit=100)
         by_gw: dict[int, list[Any]] = {}
         for r in history_runs:
-            by_gw.setdefault(r.gw, []).append(r)
-
-        def _pick_representative(runs: list[Any]) -> Any:
-            confirmed = [
-                r for r in runs
-                if r.user_action in ("adopted_move", "adopted_hold")
+            if (
+                r.user_action in ("adopted_move", "adopted_hold")
                 and r.recommendation is not None
                 and r.recommendation.primary_move is not None
-            ]
-            if confirmed:
-                return confirmed[0]
-            valid_runs = [
-                r for r in runs
-                if r.recommendation is not None and r.recommendation.primary_move is not None
-            ]
-            if valid_runs:
-                return valid_runs[0]
-            return runs[0]
+            ):
+                by_gw.setdefault(r.gw, []).append(r)
 
         history_items: list[dict[str, Any]] = []
         for gw in sorted(by_gw.keys(), reverse=True)[:limit]:
-            r = _pick_representative(by_gw[gw])
+            r = by_gw[gw][0]
             rev = db.get_review(r.run_id)
             history_items.append(
                 {
@@ -216,11 +204,7 @@ def create_app(
                     "gw": r.gw,
                     "user_action": r.user_action,
                     "created_at": r.created_at,
-                    "headline": (
-                        r.recommendation.primary_move.headline
-                        if r.recommendation and r.recommendation.primary_move
-                        else "约束冲突"
-                    ),
+                    "headline": r.recommendation.primary_move.headline,
                     "review": rev.model_dump() if rev else None,
                 }
             )
@@ -444,6 +428,8 @@ def create_app(
     async def api_review(req: ReviewRequest) -> dict[str, Any]:
         try:
             run = db.get_decision_run(req.run_id)
+            if run.user_action not in ("adopted_move", "adopted_hold"):
+                raise StorageError("仅已确认采纳或决定不动的记录才可进行赛后复盘。", status_code=400)
             existing = db.get_review(req.run_id)
             if existing is not None and req.bad_case_tag is not None and req.manual_actual_points is None:
                 updated = db.update_bad_case_tag(req.run_id, req.bad_case_tag)

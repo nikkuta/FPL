@@ -51,7 +51,7 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
       background-color: var(--bg);
       background-image: var(--bg-glow);
-      background-attachment: fixed;
+      background-repeat: no-repeat;
       color: var(--text);
       line-height: 1.5;
       min-height: 100vh;
@@ -201,7 +201,7 @@
     }
     .hidden { display: none !important; }
 
-    /* Equal-Height Two-Column Workbench */
+    /* Equal-Height Two-Column Workbench (Independent Scroll Containers) */
     .workbench-grid {
       display: grid;
       grid-template-columns: minmax(560px, 1.05fr) minmax(460px, 1fr);
@@ -222,15 +222,21 @@
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
       min-width: 0;
     }
+    .squad-panel,
     .chat-panel {
-      height: calc(100vh - 102px);
-      min-height: 680px;
-      max-height: 860px;
-      position: sticky;
-      top: 76px;
+      height: calc(100vh - 96px);
+      min-height: 640px;
+    }
+    .squad-panel {
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+    .chat-panel {
+      overflow: hidden;
     }
     @media (max-width: 1120px) {
-      .chat-panel { position: static; height: 740px; max-height: none; }
+      .squad-panel { height: auto; min-height: 0; overflow-y: visible; }
+      .chat-panel { height: 740px; min-height: 540px; }
     }
 
     .panel-header {
@@ -673,16 +679,46 @@
       padding-top: 10px;
       border-top: 1px solid var(--border);
     }
+    .hitl-btn.is-selected {
+      background: rgba(16, 185, 129, 0.22);
+      border-color: var(--accent);
+      color: #a7f3d0;
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.2);
+    }
+    .hitl-btn.primary.is-selected {
+      background: var(--accent);
+      border-color: #6ee7b7;
+      color: #031910;
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35);
+    }
 
-    .alts-section { display: flex; flex-direction: column; gap: 6px; }
+    .alts-section { display: flex; flex-direction: column; gap: 8px; }
     .alt-card {
       background: var(--surface-2);
       border: 1px solid var(--border);
       border-radius: var(--radius-md);
-      padding: 9px 12px;
+      padding: 10px 12px;
       font-size: 12.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
     }
-    .alt-head { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; font-weight: 650; }
+    .alt-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-weight: 650;
+      line-height: 1.5;
+    }
+    .alt-head .badge {
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+    .alt-reason {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
 
     /* Unified Chat Composer */
     .composer-dock {
@@ -822,13 +858,30 @@
       color: var(--muted);
       line-height: 1.55;
     }
-    .recent-box {
-      margin-top: 14px;
+    .toast-stack {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 60;
       display: flex;
-      justify-content: center;
+      flex-direction: column;
       gap: 8px;
-      flex-wrap: wrap;
+      max-width: 360px;
+      pointer-events: none;
     }
+    .toast-item {
+      pointer-events: auto;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      padding: 10px 14px;
+      font-size: 13px;
+      color: var(--text);
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+    }
+    .toast-item.ok { border-color: rgba(16, 185, 129, 0.55); color: #a7f3d0; }
+    .toast-item.warn { border-color: rgba(245, 158, 11, 0.55); color: #fde68a; }
+    .toast-item.err { border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }
   </style>
 </head>
 <body>
@@ -872,7 +925,6 @@
           <button id="landingLoadBtn" class="primary" onclick="loadFromLanding()">进入决策台 ➔</button>
         </div>
         <div id="landingErrorBox" class="alert-box alert-error hidden" style="margin-top:12px; text-align:left;"></div>
-        <div id="recentTeamsBox" class="recent-box hidden"></div>
         <div class="landing-hint">
           怎么找 Team ID？打开 FPL 官网 <strong>Points</strong> 页面，浏览器地址栏 <code>/entry/</code> 后面的数字就是你的 ID（可直接粘贴完整链接）。
         </div>
@@ -882,7 +934,7 @@
     <!-- Main Workbench View (Hidden until team is loaded) -->
     <div id="viewDecision" class="workbench-grid hidden">
       <!-- Left Panel: Team Facts & Pitch -->
-      <section class="panel">
+      <section class="panel squad-panel">
         <div class="panel-header">
           <div>
             <div class="panel-title" id="teamTitle">尚未载入球队</div>
@@ -950,7 +1002,7 @@
         <div class="panel-header" style="margin-bottom:10px; padding-bottom:10px; border-bottom:1px solid var(--border);">
           <div>
             <div class="panel-title">AI 决策助手</div>
-            <div class="muted">确定性规则 100% 校验 · 支持追问约束与粘贴赛前新闻</div>
+            <div class="muted">确定性规则 100% 校验 · 支持追问偏好与约束重算</div>
           </div>
           <button id="newChatBtn" class="hidden" onclick="startFreshDiagnosis()">新对话 / 重新体检</button>
         </div>
@@ -960,7 +1012,7 @@
             <div>
               <div style="font-size:28px; margin-bottom:6px;">🧭</div>
               <div style="font-weight:650; color:var(--text); margin-bottom:4px;">载入球队后开启本周决策对话</div>
-              <div class="muted">若本轮已有诊断将直接恢复（0 重复消耗），也可随时追问或粘贴突发新闻</div>
+              <div class="muted">若本轮已有诊断将直接恢复（0 重复消耗），也可随时追问调整约束</div>
             </div>
           </div>
         </div>
@@ -974,7 +1026,7 @@
             <button onclick="quickAsk('帮我排一下最强首发和替补顺位')">帮我排最强替补顺位</button>
           </div>
           <div class="composer-box">
-            <textarea id="chatInput" rows="1" placeholder="输入追问约束，或直接粘贴赛前伤停新闻 / 主帅发布会文本…（Enter 发送，Shift+Enter 换行）"></textarea>
+            <textarea id="chatInput" rows="1" placeholder="输入你的转会想法、队长疑问或约束条件…（Enter 发送，Shift+Enter 换行）"></textarea>
             <button id="sendBtn" class="primary" onclick="sendChatMessage()">发送</button>
           </div>
         </div>
@@ -987,7 +1039,7 @@
         <div class="panel-header">
           <div>
             <div class="panel-title">历史决策记录与赛后复盘</div>
-            <div class="muted">每轮保留 1 条最终决策记录（优先展示已确认方案），完赛后对比实际得分与不动基线</div>
+            <div class="muted">仅记录你明确确认采纳或决定不动的方案（每轮保留最新 1 条），完赛后自动对比实际得分与不动基线</div>
           </div>
           <button onclick="refreshHistoryOnly()">刷新记录</button>
         </div>
@@ -995,6 +1047,8 @@
       </section>
     </div>
   </div>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <script>
     const ACTION_LABELS = {
@@ -1062,18 +1116,17 @@
     bindIdCleaner(teamInputEl, () => loadTeam());
     bindIdCleaner(landingInputEl, () => loadFromLanding());
 
-    // Render recent Team ID shortcut on landing page if saved
-    (function initRecentTeam() {
-      try {
-        const saved = localStorage.getItem('onemove_recent_team');
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          const box = document.getElementById('recentTeamsBox');
-          box.innerHTML = `<button class="ghost" onclick="loadTeam('${escapeHtml(parsed.id)}')">上次查看：${escapeHtml(parsed.name || parsed.id)} (${escapeHtml(parsed.id)}) ➔</button>`;
-          box.classList.remove('hidden');
-        }
-      } catch (e) {}
-    })();
+    function showToast(message, type = 'ok') {
+      const stack = document.getElementById('toastStack');
+      if (!stack) return;
+      const el = document.createElement('div');
+      el.className = `toast-item ${type}`;
+      el.textContent = message;
+      stack.appendChild(el);
+      setTimeout(() => {
+        el.remove();
+      }, 3200);
+    }
 
     const chatInputEl = document.getElementById('chatInput');
     chatInputEl.addEventListener('keydown', (e) => {
@@ -1120,9 +1173,12 @@
 
     function setRunning(flag) {
       state.isRunning = flag;
-      ['newChatBtn', 'sendBtn', 'loadBtn', 'landingLoadBtn'].forEach(id => {
+      ['newChatBtn', 'sendBtn', 'loadBtn', 'landingLoadBtn', 'toggleCalBtn'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.disabled = flag;
+      });
+      document.querySelectorAll('.quick-pills button').forEach(btn => {
+        btn.disabled = flag;
       });
     }
 
@@ -1180,13 +1236,6 @@
         state.lastRunId = null;
         state.highlightSellIds = new Set();
         state.highlightCaptainName = '';
-
-        try {
-          localStorage.setItem(
-            'onemove_recent_team',
-            JSON.stringify({ id: String(data.snapshot.team_id), name: data.snapshot.team_name })
-          );
-        } catch (e) {}
 
         renderSnapshot(data.snapshot);
         renderHistory(data.history || []);
@@ -1394,13 +1443,14 @@
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        alert(data.detail || '校准保存失败，请检查输入范围（FT 需在 1~5 之间）。');
+        showToast(data.detail || '校准保存失败，请检查输入范围（FT 需在 1~5 之间）。', 'err');
         return;
       }
       if (data.snapshot) {
         state.snapshot = data.snapshot;
         renderSnapshot(data.snapshot);
         document.getElementById('calDrawer').classList.add('hidden');
+        showToast('校准已保存，正在基于新账本重新体检…', 'ok');
         startFreshDiagnosis();
       }
     }
@@ -1412,8 +1462,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ team_id: state.teamId, reset: true }),
       });
-      if (!resp.ok) { alert('重置校准失败，请稍后重试。'); return; }
+      if (!resp.ok) { showToast('重置校准失败，请稍后重试。', 'err'); return; }
       document.getElementById('calDrawer').classList.add('hidden');
+      showToast('已恢复官方默认估算值。', 'ok');
       loadTeam();
     }
 
@@ -1616,7 +1667,7 @@
                   <span class="badge">${escapeHtml(actionLabel(a.action_type))}</span>
                   <span>${escapeHtml(a.summary)}</span>
                 </div>
-                <div class="muted">不选原因：${escapeHtml(a.why_not_primary)}</div>
+                <div class="alt-reason">不选原因：${escapeHtml(a.why_not_primary)}</div>
               </div>`).join('')}
           </div>`
         : '';
@@ -1625,9 +1676,22 @@
         ? '<span class="badge">已恢复本轮最新建议</span>'
         : '<span class="muted">规则与财务已核验</span>';
 
-      const curStatus = data.user_action && data.user_action !== 'pending'
-        ? `✅ 已记录「${USER_ACTION_LABELS[data.user_action] || data.user_action}」`
+      const curAction = data.user_action || 'pending';
+      const curStatus = curAction !== 'pending'
+        ? `✅ 已记录「${USER_ACTION_LABELS[curAction] || curAction}」`
         : '';
+
+      const isHoldPrimary = pm.action_type === 'hold';
+      const hitlButtonsHtml = isHoldPrimary
+        ? `
+            <button class="hitl-btn primary ${curAction === 'adopted_hold' ? 'is-selected' : ''}" data-action="adopted_hold" onclick="confirmDecision('${runId}', 'adopted_hold')">采纳：本周不动</button>
+            <button class="hitl-btn ghost ${curAction === 'ignored' ? 'is-selected' : ''}" data-action="ignored" onclick="confirmDecision('${runId}', 'ignored')">暂不采纳</button>
+          `
+        : `
+            <button class="hitl-btn primary ${curAction === 'adopted_move' ? 'is-selected' : ''}" data-action="adopted_move" onclick="confirmDecision('${runId}', 'adopted_move')">我已采纳并去官网操作</button>
+            <button class="hitl-btn ${curAction === 'adopted_hold' ? 'is-selected' : ''}" data-action="adopted_hold" onclick="confirmDecision('${runId}', 'adopted_hold')">我决定本周不动</button>
+            <button class="hitl-btn ghost ${curAction === 'ignored' ? 'is-selected' : ''}" data-action="ignored" onclick="confirmDecision('${runId}', 'ignored')">暂不采纳</button>
+          `;
 
       return `
         <div class="hero-card">
@@ -1672,10 +1736,8 @@
             <div class="trace-list">${traceItems || '<div>已完成本次决策核验</div>'}</div>
           </details>
 
-          <div class="hitl-bar">
-            <button class="primary" onclick="confirmDecision('${runId}', 'adopted_move')">我已采纳并去官网操作</button>
-            <button onclick="confirmDecision('${runId}', 'adopted_hold')">本周决定不动</button>
-            <button class="ghost" onclick="confirmDecision('${runId}', 'ignored')">暂不采纳</button>
+          <div class="hitl-bar" id="hitlBar-${runId}">
+            ${hitlButtonsHtml}
             <span id="confirmMsg-${runId}" class="muted">${escapeHtml(curStatus)}</span>
           </div>
         </div>
@@ -1698,19 +1760,31 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ run_id: runId, user_action: action }),
       });
-      if (resp.ok) {
-        const msgEl = document.getElementById(`confirmMsg-${runId}`);
-        if (msgEl) msgEl.textContent = `✅ 已记录「${USER_ACTION_LABELS[action] || action}」，请前往 FPL 官网手动执行`;
-        refreshHistoryOnly();
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        showToast(errData.detail || '保存确认状态失败，请稍后重试。', 'err');
+        return;
       }
+      const bar = document.getElementById(`hitlBar-${runId}`);
+      if (bar) {
+        bar.querySelectorAll('.hitl-btn').forEach(btn => {
+          btn.classList.toggle('is-selected', btn.dataset.action === action);
+        });
+      }
+      const msgEl = document.getElementById(`confirmMsg-${runId}`);
+      const suffix = action === 'adopted_move' ? '，请前往 FPL 官网手动执行' : '';
+      if (msgEl) msgEl.textContent = `✅ 已记录「${USER_ACTION_LABELS[action] || action}」${suffix}`;
+      showToast(`已记录「${USER_ACTION_LABELS[action] || action}」`, 'ok');
+      refreshHistoryOnly();
     }
 
     function renderHistory(items) {
       const box = document.getElementById('historyContainer');
       if (!items.length) {
-        box.innerHTML = '<div class="muted">暂无历史决策记录。</div>';
+        box.innerHTML = '<div class="muted">暂无已确认的历史决策记录。在决策台点击“采纳”或“决定不动”后，对应轮次会出现在这里。</div>';
         return;
       }
+      const currentGw = state.snapshot ? Number(state.snapshot.gw) : null;
       const tagOptions = [
         ['', '无问题标签'],
         ['missed_news', '漏看赛前新闻'],
@@ -1721,10 +1795,19 @@
       ];
       box.innerHTML = items.map(item => {
         const rev = item.review;
+        const isCurrentUnfinished = !rev && currentGw !== null && Number(item.gw) >= currentGw;
         const curTag = rev ? (rev.bad_case_tag || '') : '';
         const optsHtml = tagOptions.map(([val, label]) =>
           `<option value="${val}" ${curTag === val ? 'selected' : ''}>${label}</option>`
         ).join('');
+        const rightControls = isCurrentUnfinished
+          ? `<span class="badge">⏳ 等待 GW${item.gw} 完赛后自动复盘</span>`
+          : `
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <input id="pts-${item.run_id}" type="number" placeholder="手动实际分" value="${rev ? rev.actual_points : ''}" style="width:96px;" />
+              <select id="tag-${item.run_id}">${optsHtml}</select>
+              <button onclick="manualReview('${item.run_id}')">${rev ? '更新复盘' : '立即复盘'}</button>
+            </div>`;
         return `
           <div class="history-card">
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
@@ -1733,11 +1816,7 @@
               <span class="badge">${escapeHtml(USER_ACTION_LABELS[item.user_action] || item.user_action)}</span>
               ${rev ? `<span class="badge ok">实际 ${rev.actual_points}分 ｜ 不动 ${rev.hold_baseline_points}分（${rev.delta >= 0 ? '+' : ''}${rev.delta}）${(rev.gw_average_points != null && rev.delta_vs_average != null) ? ` ｜ 全服均分 ${rev.gw_average_points}分（${rev.delta_vs_average >= 0 ? '+' : ''}${rev.delta_vs_average}）` : ''}</span>` : ''}
             </div>
-            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-              <input id="pts-${item.run_id}" type="number" placeholder="手动实际分" value="${rev ? rev.actual_points : ''}" style="width:96px;" />
-              <select id="tag-${item.run_id}">${optsHtml}</select>
-              <button onclick="manualReview('${item.run_id}')">${rev ? '更新复盘' : '立即复盘'}</button>
-            </div>
+            ${rightControls}
           </div>`;
       }).join('');
     }
@@ -1757,7 +1836,11 @@
         }),
       });
       const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) { alert(data.detail || '暂不可复盘'); return; }
+      if (!resp.ok) {
+        showToast(data.detail || '该轮次暂不可复盘，请等待完赛后再试。', 'warn');
+        return;
+      }
+      showToast('赛后复盘已更新。', 'ok');
       await refreshHistoryOnly();
     }
   </script>

@@ -248,12 +248,53 @@ def test_unfinished_gw_and_missing_run_id_errors(tmp_path: Path) -> None:
     db = SQLiteStorage(tmp_path / "test.db")
     bundle = load_demo_snapshot()
     res = _make_sample_agent_result([12], [16], "transfer_1")
-    run = db.save_decision_run("r-1", bundle.snapshot, res)
+    run_pending = db.save_decision_run("r-1", bundle.snapshot, res)
 
+    with pytest.raises(StorageError) as exc_pending:
+        compute_post_gw_review(run_pending, {}, gw_finished=True)
+    assert exc_pending.value.status_code == 400
+    assert "仅已确认采纳" in exc_pending.value.message
+
+    run = db.update_user_action("r-1", "adopted_move")
     with pytest.raises(StorageError) as exc_unfin:
         compute_post_gw_review(run, {}, gw_finished=False)
+    assert exc_unfin.value.status_code == 409
     assert "尚未全部结束" in exc_unfin.value.message
 
     with pytest.raises(StorageError) as exc_missing:
         db.get_decision_run("does-not-exist")
     assert "未找到" in exc_missing.value.message
+
+
+def test_b04_single_confirmed_per_gw_and_skip_pending_auto_review(tmp_path: Path) -> None:
+    db = SQLiteStorage(tmp_path / "test.db")
+    bundle = load_demo_snapshot()
+    res = _make_sample_agent_result([12], [16], "transfer_1")
+
+    db.save_decision_run("run-a", bundle.snapshot, res)
+    db.save_decision_run("run-b", bundle.snapshot, res)
+
+    # Pure pending runs must never enter auto-review
+    async def fake_live(gw: int) -> tuple[bool, dict[int, tuple[int, int]]]:
+        return True, {i: (5, 90) for i in range(1, 20)}
+
+    reviews_pending = asyncio.run(
+        auto_review_pending_runs(db, bundle.snapshot.team_id, live_fetcher=fake_live, limit=5)
+    )
+    assert reviews_pending == []
+
+    # Confirm run-b first, then change mind and confirm older run-a -> run-b becomes ignored
+    db.update_user_action("run-b", "adopted_move")
+    db.update_user_action("run-a", "adopted_hold")
+
+    assert db.get_decision_run("run-b").user_action == "ignored"
+    assert db.get_decision_run("run-a").user_action == "adopted_hold"
+
+    unreviewed = db.list_unreviewed_runs(bundle.snapshot.team_id, limit=5)
+    assert [r.run_id for r in unreviewed] == ["run-a"]
+
+    reviews = asyncio.run(
+        auto_review_pending_runs(db, bundle.snapshot.team_id, live_fetcher=fake_live, limit=5)
+    )
+    assert [rv.run_id for rv in reviews] == ["run-a"]
+

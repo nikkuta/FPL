@@ -145,3 +145,12 @@ flowchart TD
 
 1. **按 `team_id` 严格隔离**：`team_calibrations` 以 `team_id` 为主键、`decision_runs` 按 `(team_id, gw)` 索引查询；不同 `team_id` 的校准值、决策历史与赛后复盘互不干扰、绝不串台。
 2. **无登录模式下的共享语义**：因 Phase 1 刻意不做账号与权限体系（`D-01`），同一后端实例下，不同设备或用户访问**同一个 `team_id`** 时会共享该球队的校准与历史记录；若未来开放公网多租户，只需增加轻量匿名 `session_id` 做 `(session_id, team_id)` 复合隔离即可。
+
+---
+
+## 7. V1.0.x 口径修订记录（B-04：仅已采纳记录入历史与复盘）
+
+1. **同轮唯一采纳互斥**：调用 `update_user_action` 将某条记录确认为 `adopted_move` 或 `adopted_hold` 时，在同一 SQLite 事务内自动将该 `(team_id, gw)` 下其余已采纳记录降级为 `ignored`。确保同一轮次在任意时刻最多只有 **1 条** 生效的采纳决策（自然覆盖“先采纳 Run B 后反悔改采纳 Run A”的场景，避免同轮重复复盘）。
+2. **历史列表严格过滤**：`/api/history/{team_id}` 与 `/api/snapshot` 的 `history` 仅返回 `user_action IN ('adopted_move', 'adopted_hold')` 且包含合法主推方案的记录，不再用未确认的 `pending` 试探对话兜底。
+3. **赛后复盘严格门禁**：`list_unreviewed_runs`（自动复盘）、`compute_post_gw_review` 与 `POST /api/review` 仅允许对 `adopted_move` / `adopted_hold` 记录进行计分复盘；对未采纳记录发起手动复盘时返回 `400` 明确提示。
+

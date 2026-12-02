@@ -333,12 +333,31 @@ class SQLiteStorage:
 
     def update_user_action(self, run_id: str, user_action: UserAction) -> DecisionRunRecord:
         with self._connect() as conn:
-            cur = conn.execute(
+            row = conn.execute(
+                "SELECT team_id, gw FROM decision_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                raise StorageError(f"未找到对应的决策记录（run_id={run_id}）。", status_code=404)
+
+            # Enforce at most one active confirmed decision per (team_id, gw)
+            if user_action in ("adopted_move", "adopted_hold"):
+                conn.execute(
+                    """
+                    UPDATE decision_runs
+                    SET user_action = 'ignored'
+                    WHERE team_id = ?
+                      AND gw = ?
+                      AND run_id != ?
+                      AND user_action IN ('adopted_move', 'adopted_hold')
+                    """,
+                    (int(row["team_id"]), int(row["gw"]), run_id),
+                )
+
+            conn.execute(
                 "UPDATE decision_runs SET user_action = ? WHERE run_id = ?",
                 (user_action, run_id),
             )
-            if cur.rowcount == 0:
-                raise StorageError(f"未找到对应的决策记录（run_id={run_id}）。", status_code=404)
         return self.get_decision_run(run_id)
 
     def list_decision_runs(self, team_id: int, limit: int = 20) -> list[DecisionRunRecord]:
@@ -358,10 +377,8 @@ class SQLiteStorage:
                 WHERE d.team_id = ?
                   AND r.run_id IS NULL
                   AND d.validated_move_json IS NOT NULL
-                  AND d.user_action != 'ignored'
-                ORDER BY
-                  CASE WHEN d.user_action IN ('adopted_move', 'adopted_hold') THEN 0 ELSE 1 END,
-                  d.created_at DESC
+                  AND d.user_action IN ('adopted_move', 'adopted_hold')
+                ORDER BY d.created_at DESC
                 LIMIT ?
                 """,
                 (team_id, limit),
@@ -523,6 +540,8 @@ def compute_post_gw_review(
     bad_case_tag: str = "",
 ) -> PostGWReview:
     """Compute Hold Baseline & Global Average vs Actual/Adopted score for a DecisionRunRecord."""
+    if run.user_action not in ("adopted_move", "adopted_hold"):
+        raise StorageError("仅已确认采纳或决定不动的记录才可进行赛后复盘。", status_code=400)
     if not gw_finished:
         raise StorageError(f"第 {run.gw} 轮比赛尚未全部结束，暂不可进行赛后复盘。", status_code=409)
 
