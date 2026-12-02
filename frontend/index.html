@@ -1255,9 +1255,21 @@
 
     function toggleCalibration() { document.getElementById('calDrawer').classList.toggle('hidden'); }
 
-    function scrollChatToBottom() {
+    let autoFollowScroll = true;
+    const chatStreamEl = document.getElementById('chatStream');
+    if (chatStreamEl) {
+      chatStreamEl.addEventListener('scroll', () => {
+        const distFromBottom = chatStreamEl.scrollHeight - chatStreamEl.scrollTop - chatStreamEl.clientHeight;
+        autoFollowScroll = distFromBottom <= 60;
+      });
+    }
+
+    function scrollChatToBottom(force = false) {
       const stream = document.getElementById('chatStream');
-      stream.scrollTop = stream.scrollHeight;
+      if (!stream) return;
+      if (force || autoFollowScroll) {
+        stream.scrollTop = stream.scrollHeight;
+      }
     }
 
     function setRunning(flag) {
@@ -1645,7 +1657,8 @@
           <div class="stepper-sub js-stepper-sub"></div>
         </div>`;
       stream.appendChild(aiMsg);
-      scrollChatToBottom();
+      autoFollowScroll = true;
+      scrollChatToBottom(true);
 
       const stepperTitle = aiMsg.querySelector('.js-stepper-title');
       const stepperSub = aiMsg.querySelector('.js-stepper-sub');
