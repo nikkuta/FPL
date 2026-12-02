@@ -16,7 +16,13 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from backend.agent import AgentOutputPayload, LLMClient, TraceStep, run_decision_agent
+from backend.agent import (
+    AgentOutputPayload,
+    IntentHint,
+    LLMClient,
+    TraceStep,
+    run_routed_agent,
+)
 from backend.fpl_client import FPLClientError, fetch_team_snapshot
 from backend.models import SnapshotBundle
 from backend.storage import (
@@ -121,6 +127,7 @@ class AgentRunRequest(BaseModel):
     user_constraints: str = ""
     pasted_news: str = ""
     previous_run_id: str | None = None
+    intent_hint: IntentHint = "auto"
 
 
 class ConfirmDecisionRequest(BaseModel):
@@ -346,11 +353,12 @@ def create_app(
 
             async def _run() -> Any:
                 try:
-                    return await run_decision_agent(
+                    return await run_routed_agent(
                         bundle,
                         llm_client=get_llm(),
                         user_constraints=req.user_constraints,
                         pasted_news=req.pasted_news,
+                        intent_hint=req.intent_hint,
                         previous_recommendation=prev_rec,
                         on_event=on_event,
                     )
@@ -370,8 +378,32 @@ def create_app(
                     yield _format_sse(
                         "error",
                         {
+                            "mode": result.mode,
                             "status": "error",
                             "error_message": result.error_message or "AI 推理异常，请重试。",
+                            "reasoning_trace": [s.model_dump() for s in result.reasoning_trace],
+                        },
+                    )
+                elif result.mode == "oos":
+                    yield _format_sse(
+                        "final",
+                        {
+                            "mode": "oos",
+                            "status": "ok",
+                            "reply": result.oos_reply or "",
+                        },
+                    )
+                elif result.mode == "fast_qa":
+                    yield _format_sse(
+                        "final",
+                        {
+                            "mode": "fast_qa",
+                            "status": "ok",
+                            "fast_qa": (
+                                result.fast_qa.model_dump()
+                                if result.fast_qa
+                                else None
+                            ),
                             "reasoning_trace": [s.model_dump() for s in result.reasoning_trace],
                         },
                     )
@@ -387,6 +419,7 @@ def create_app(
                     yield _format_sse(
                         "final",
                         {
+                            "mode": "decision",
                             "run_id": run_id,
                             "status": result.status,
                             "recommendation": (

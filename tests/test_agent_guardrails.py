@@ -388,3 +388,114 @@ def test_p0_tool_bad_args_and_captain_guardrail_and_zero_tool_conflict() -> None
     assert res_zero.status == "error"
     assert "未调用任何工具" in (res_zero.error_message or "")
 
+
+def test_v15_intent_router_and_fast_qa_tool_isolation() -> None:
+    from backend.agent import (
+        FAST_QA_ALLOWED_TOOLS,
+        classify_intent,
+        run_fast_qa,
+        run_routed_agent,
+    )
+
+    bundle = load_demo_snapshot()
+
+    class RecordingLLM:
+        def __init__(self, responses: list[LLMResponse]) -> None:
+            self._responses = list(responses)
+            self.seen_tool_names: list[set[str]] = []
+            self.calls = 0
+
+        async def complete(self, messages: list[dict], tools: list[dict]) -> LLMResponse:
+            self.calls += 1
+            self.seen_tool_names.append(
+                {t.get("function", {}).get("name", "") for t in tools}
+            )
+            return self._responses.pop(0)
+
+    # 1. Level-1 greeting bypasses LLM (0 calls) and returns OOS greeting
+    rec_unused = RecordingLLM([])
+    res_greet = asyncio.run(
+        run_routed_agent(bundle, llm_client=rec_unused, user_constraints="你好！")
+    )
+    assert res_greet.status == "ok"
+    assert res_greet.mode == "oos"
+    assert res_greet.oos_reply is not None and "One Move" in res_greet.oos_reply
+    assert rec_unused.calls == 0
+
+    # 2. Level-1 explicit intent_hint skips classifier
+    mode_hint, _, _ = asyncio.run(
+        classify_intent("随便说点什么", intent_hint="fast_qa", llm_client=rec_unused)
+    )
+    assert mode_hint == "fast_qa"
+    assert rec_unused.calls == 0
+
+    # 3. Level-2 classifier returns oos for out-of-scope free text
+    rec_oos = RecordingLLM([LLMResponse(content='{"intent": "oos"}', tool_calls=[])])
+    res_oos = asyncio.run(
+        run_routed_agent(bundle, router_client=rec_oos, llm_client=rec_unused, user_constraints="帮我写个周报")
+    )
+    assert res_oos.mode == "oos"
+    assert "英超 FPL" in (res_oos.oos_reply or "")
+    assert rec_oos.calls == 1
+    assert rec_unused.calls == 0
+
+    # 4. Level-2 classifier malformed JSON conservatively falls back to decision
+    rec_bad_cls = RecordingLLM([LLMResponse(content="not-json", tool_calls=[])])
+    mode_fb, _, _ = asyncio.run(
+        classify_intent("中场太弱怎么办", intent_hint="auto", llm_client=rec_bad_cls)
+    )
+    assert mode_fb == "decision"
+
+    # 5. Fast QA physical tool isolation + deterministic suggested_lineup injection
+    qa_json = json.dumps(
+        {
+            "qa_type": "lineup",
+            "answer": "建议维持 3-4-3，队长首选 Salah，副队长 Haaland。",
+            "highlights": [{"label": "推荐队长", "value": "Salah", "note": "预期分最高"}],
+        },
+        ensure_ascii=False,
+    )
+    rec_router_qa = RecordingLLM([LLMResponse(content='{"intent": "fast_qa"}', tool_calls=[])])
+    rec_qa = RecordingLLM(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="q1",
+                        name="suggest_best_lineup",
+                        arguments={"squad_15_ids": [p.id for p in bundle.snapshot.players]},
+                    ),
+                    # Even if mocked LLM tries to call transfer tool, Fast QA blocks it
+                    ToolCallRequest(
+                        id="q2",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]},
+                    ),
+                ],
+            ),
+            LLMResponse(content=qa_json, tool_calls=[]),
+        ]
+    )
+    res_qa = asyncio.run(
+        run_routed_agent(
+            bundle,
+            router_client=rec_router_qa,
+            llm_client=rec_qa,
+            user_constraints="帮我排最强首发和替补顺位",
+        )
+    )
+    assert res_qa.status == "ok"
+    assert res_qa.mode == "fast_qa"
+    assert res_qa.fast_qa is not None
+    assert res_qa.fast_qa.qa_type == "lineup"
+    assert res_qa.fast_qa.suggested_lineup is not None
+    assert len(res_qa.fast_qa.suggested_lineup["starters"]) == 11
+    # Classifier call had 0 tools; Fast QA calls only saw FAST_QA_ALLOWED_TOOLS
+    assert rec_router_qa.seen_tool_names[0] == set()
+    for tset in rec_qa.seen_tool_names:
+        assert tset == set(FAST_QA_ALLOWED_TOOLS)
+        assert "simulate_and_validate_move" not in tset
+        assert "search_transfer_candidates" not in tset
+
+

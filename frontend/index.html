@@ -747,6 +747,59 @@
       font-size: 12px;
       line-height: 1.5;
     }
+    .alts-collapse {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 8px 12px;
+    }
+    .alts-collapse summary {
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 650;
+      color: var(--muted);
+      user-select: none;
+    }
+    .alts-collapse[open] summary {
+      margin-bottom: 8px;
+      color: var(--text);
+    }
+
+    /* Fast QA Card */
+    .qa-card {
+      background: var(--surface-2);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .qa-answer {
+      margin: 0;
+      font-size: 13.5px;
+      line-height: 1.6;
+      color: var(--text);
+    }
+    .qa-highlights {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .qa-hl-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+      font-size: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 130px;
+    }
+    .qa-hl-k { color: var(--muted); font-size: 11px; }
+    .qa-hl-v { color: var(--cyan); font-weight: 700; font-size: 13px; }
+    .qa-hl-n { color: var(--muted); font-size: 11px; }
 
     /* Unified Chat Composer */
     .composer-dock {
@@ -1014,6 +1067,11 @@
           </div>
         </div>
 
+        <div id="previewBanner" class="banner hidden" style="margin-bottom:10px; padding:8px 12px;">
+          <span id="previewBannerText">🔍 当前为轻问答排阵预览（只读，未修改官网阵容）</span>
+          <button class="ghost" onclick="clearLineupPreview()">恢复原阵</button>
+        </div>
+
         <div id="squadContainer" class="pitch-wrap">
           <div class="empty-state">
             <div>
@@ -1030,9 +1088,9 @@
         <div class="panel-header" style="margin-bottom:10px; padding-bottom:10px; border-bottom:1px solid var(--border);">
           <div>
             <div class="panel-title">AI 决策助手</div>
-            <div class="muted">确定性规则 100% 校验 · 支持追问偏好与约束重算</div>
+            <div class="muted">轻问答秒出结论 · 涉及转会 100% 过确定性规则校验</div>
           </div>
-          <button id="newChatBtn" class="hidden" onclick="startFreshDiagnosis()">新对话 / 重新体检</button>
+          <button id="newChatBtn" class="hidden" onclick="startFreshDiagnosis()">全队体检</button>
         </div>
 
         <div id="chatStream" class="chat-stream">
@@ -1040,7 +1098,7 @@
             <div>
               <div style="font-size:28px; margin-bottom:6px;">🧭</div>
               <div style="font-weight:650; color:var(--text); margin-bottom:4px;">载入球队后开启本周决策对话</div>
-              <div class="muted">若本轮已有诊断将直接恢复（0 重复消耗），也可随时追问调整约束</div>
+              <div class="muted">不会自动消耗推演额度，点击体检或直接提问即可开始</div>
             </div>
           </div>
         </div>
@@ -1048,13 +1106,13 @@
         <!-- Unified Bottom Composer -->
         <div class="composer-dock">
           <div class="quick-pills">
-            <button onclick="quickAsk('谁当队长最稳？对比一下前两名候选')">谁当队长最稳？</button>
-            <button onclick="quickAsk('算一下本周完全不动值不值，保留转会名额收益如何')">算一下“不动”值不值</button>
-            <button onclick="quickAsk('在不扣分的前提下，有哪些可行的转会方案？')">不扣分能换谁？</button>
-            <button onclick="quickAsk('帮我排一下最强首发和替补顺位')">帮我排最强替补顺位</button>
+            <button onclick="quickAsk('谁当队长最稳？对比一下前两名候选', 'fast_qa')">谁当队长最稳？</button>
+            <button onclick="quickAsk('帮我排一下最强首发和替补顺位', 'fast_qa')">帮我排最强替补顺位</button>
+            <button onclick="quickAsk('算一下本周完全不动值不值，保留转会名额收益如何', 'decision')">算一下“不动”值不值</button>
+            <button onclick="quickAsk('在不扣分的前提下，有哪些可行的转会方案？', 'decision')">不扣分能换谁？</button>
           </div>
           <div class="composer-box">
-            <textarea id="chatInput" rows="1" placeholder="输入你的转会想法、队长疑问或约束条件…（Enter 发送，Shift+Enter 换行）"></textarea>
+            <textarea id="chatInput" rows="1" placeholder="问队长、排阵、查球员，或输入你的转会想法与约束条件…（Enter 发送，Shift+Enter 换行）"></textarea>
             <button id="sendBtn" class="primary" onclick="sendChatMessage()">发送</button>
           </div>
         </div>
@@ -1107,6 +1165,9 @@
       lastRunId: null,
       highlightSellIds: new Set(),
       highlightCaptainName: '',
+      previewLineup: null,
+      qaPayloads: {},
+      qaSeq: 0,
       isRunning: false,
     };
 
@@ -1264,6 +1325,9 @@
         state.lastRunId = null;
         state.highlightSellIds = new Set();
         state.highlightCaptainName = '';
+        state.previewLineup = null;
+        state.qaPayloads = {};
+        document.getElementById('previewBanner').classList.add('hidden');
 
         renderSnapshot(data.snapshot);
         renderHistory(data.history || []);
@@ -1282,26 +1346,43 @@
         }
 
         const stream = document.getElementById('chatStream');
-        stream.innerHTML = '';
-
-        // Reuse latest GW run if available (0 LLM tokens burned on page reload)
-        if (data.latest_gw_run) {
-          state.lastRunId = data.latest_gw_run.run_id;
-          syncPitchHighlights(data.latest_gw_run.recommendation);
-          const aiMsg = document.createElement('div');
-          aiMsg.className = 'msg-ai';
-          aiMsg.innerHTML = buildDecisionCardHtml(data.latest_gw_run, true);
-          stream.appendChild(aiMsg);
-          scrollChatToBottom();
-        } else {
-          await executeAgentTurn({ userPrompt: '', isFollowUp: false });
-        }
+        stream.innerHTML = `
+          <div class="empty-state">
+            <div style="max-width:360px;">
+              <div style="font-size:28px; margin-bottom:8px;">🧭</div>
+              <div style="font-weight:700; font-size:15px; color:var(--text); margin-bottom:6px;">
+                GW${data.snapshot.gw} 球队档案已就绪
+              </div>
+              <div class="muted" style="margin-bottom:14px; line-height:1.6;">
+                为避免浪费推演额度，系统不会自动生成长篇周报。你可以点击下方按钮做完整体检，或直接点底部快捷问题/输入提问。
+              </div>
+              <button class="primary" onclick="startFreshDiagnosis()">开始本周全队体检</button>
+            </div>
+          </div>`;
       } catch (err) {
         showLoadError('网络连接异常，请检查本地服务是否运行。', cleanedId);
       } finally {
         if (lBtn) { lBtn.disabled = false; lBtn.textContent = '进入决策台 ➔'; }
         if (tBtn) { tBtn.disabled = false; }
       }
+    }
+
+    function previewSuggestedLineup(qaKey) {
+      const lineup = state.qaPayloads[qaKey];
+      if (!lineup || !state.snapshot) return;
+      state.previewLineup = lineup;
+      const capName = lineup.captain?.name || '-';
+      const formStr = lineup.formation ? `（${lineup.formation} · 队长 ${capName}）` : '';
+      document.getElementById('previewBannerText').textContent =
+        `🔍 当前为轻问答排阵预览${formStr}（只读，未修改官网阵容）`;
+      document.getElementById('previewBanner').classList.remove('hidden');
+      renderSquad(state.snapshot);
+    }
+
+    function clearLineupPreview() {
+      state.previewLineup = null;
+      document.getElementById('previewBanner').classList.add('hidden');
+      if (state.snapshot) renderSquad(state.snapshot);
     }
 
     function syncPitchHighlights(rec) {
@@ -1358,7 +1439,21 @@
 
     function renderSquad(snap) {
       const container = document.getElementById('squadContainer');
-      const sorted = [...snap.players].sort((a, b) =>
+      let effectivePlayers = snap.players;
+      if (state.previewLineup && Array.isArray(state.previewLineup.starters) && Array.isArray(state.previewLineup.bench)) {
+        const starterIds = new Set(state.previewLineup.starters.map(x => x.id));
+        const benchOrderMap = new Map(state.previewLineup.bench.map((x, idx) => [x.id, idx + 1]));
+        const capId = state.previewLineup.captain?.id;
+        const vcId = state.previewLineup.vice_captain?.id;
+        effectivePlayers = snap.players.map(p => ({
+          ...p,
+          is_starter: starterIds.has(p.id),
+          bench_order: starterIds.has(p.id) ? 0 : (benchOrderMap.get(p.id) ?? p.bench_order),
+          is_captain: capId ? p.id === capId : p.is_captain,
+          is_vice_captain: vcId ? p.id === vcId : p.is_vice_captain,
+        }));
+      }
+      const sorted = [...effectivePlayers].sort((a, b) =>
         a.is_starter === b.is_starter ? a.bench_order - b.bench_order : a.is_starter ? -1 : 1
       );
       const starters = sorted.filter(p => p.is_starter);
@@ -1478,8 +1573,7 @@
         state.snapshot = data.snapshot;
         renderSnapshot(data.snapshot);
         document.getElementById('calDrawer').classList.add('hidden');
-        showToast('校准已保存，正在基于新账本重新体检…', 'ok');
-        startFreshDiagnosis();
+        showToast('校准已保存，可点击「全队体检」或直接提问。', 'ok');
       }
     }
 
@@ -1499,15 +1593,16 @@
     function startFreshDiagnosis() {
       if (!state.teamId || state.isRunning) return;
       const stream = document.getElementById('chatStream');
-      stream.innerHTML = '';
+      if (stream.querySelector('.empty-state')) stream.innerHTML = '';
       state.lastRunId = null;
-      executeAgentTurn({ userPrompt: '', isFollowUp: false });
+      executeAgentTurn({ userPrompt: '', isFollowUp: false, intentHint: 'decision' });
     }
 
-    function quickAsk(text) {
+    function quickAsk(text, intentHint = 'auto') {
       if (!state.teamId || state.isRunning) return;
-      chatInputEl.value = text;
-      sendChatMessage();
+      const stream = document.getElementById('chatStream');
+      if (stream.querySelector('.empty-state')) stream.innerHTML = '';
+      executeAgentTurn({ userPrompt: text, isFollowUp: true, intentHint });
     }
 
     function sendChatMessage() {
@@ -1515,10 +1610,12 @@
       const text = chatInputEl.value.trim();
       if (!text) return;
       chatInputEl.value = '';
-      executeAgentTurn({ userPrompt: text, isFollowUp: true });
+      const stream = document.getElementById('chatStream');
+      if (stream.querySelector('.empty-state')) stream.innerHTML = '';
+      executeAgentTurn({ userPrompt: text, isFollowUp: true, intentHint: 'auto' });
     }
 
-    async function executeAgentTurn({ userPrompt, isFollowUp }) {
+    async function executeAgentTurn({ userPrompt, isFollowUp, intentHint = 'auto' }) {
       if (!state.teamId || state.isRunning) return;
       setRunning(true);
 
@@ -1537,7 +1634,7 @@
         <div class="stepper-card">
           <div class="stepper-top">
             <span class="pulse-dot"></span>
-            <span class="js-stepper-title">正在连接 AI 决策大脑…</span>
+            <span class="js-stepper-title">正在连接 AI 决策助手…</span>
           </div>
           <div class="stepper-sub js-stepper-sub"></div>
         </div>`;
@@ -1557,6 +1654,7 @@
             user_constraints: isFollowUp ? userPrompt : '',
             pasted_news: '',
             previous_run_id: isFollowUp ? state.lastRunId : null,
+            intent_hint: intentHint,
           }),
         });
 
@@ -1595,6 +1693,41 @@
       }
     }
 
+    function buildFastQACardHtml(qa) {
+      if (!qa) return '<div class="qa-card"><p class="qa-answer">已完成查询。</p></div>';
+      const hlHtml = (qa.highlights || []).length
+        ? `<div class="qa-highlights">
+            ${qa.highlights.map(h => `
+              <div class="qa-hl-item">
+                <span class="qa-hl-k">${escapeHtml(h.label)}</span>
+                <span class="qa-hl-v">${escapeHtml(h.value)}</span>
+                ${h.note ? `<span class="qa-hl-n">${escapeHtml(h.note)}</span>` : ''}
+              </div>`).join('')}
+          </div>`
+        : '';
+
+      let previewBtnHtml = '';
+      if (qa.suggested_lineup && Array.isArray(qa.suggested_lineup.starters)) {
+        const qaKey = `qa_${++state.qaSeq}`;
+        state.qaPayloads[qaKey] = qa.suggested_lineup;
+        previewBtnHtml = `
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <button onclick="previewSuggestedLineup('${qaKey}')">⚽ 在左侧球场预览此排阵</button>
+            <span class="muted">仅预览，不修改官网或写入复盘</span>
+          </div>`;
+      }
+
+      return `
+        <div class="qa-card">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span class="badge">轻量问答 · 只读</span>
+          </div>
+          <p class="qa-answer">${escapeHtml(qa.answer)}</p>
+          ${hlHtml}
+          ${previewBtnHtml}
+        </div>`;
+    }
+
     function handleSseBlock(block, aiMsg, stepperTitle, stepperSub) {
       let ev = 'message';
       let dataStr = '{}';
@@ -1625,6 +1758,16 @@
       }
 
       if (ev === 'final') {
+        if (data.mode === 'oos') {
+          aiMsg.innerHTML = `<div class="qa-card"><p class="qa-answer" style="white-space:pre-line;">${escapeHtml(data.reply || '')}</p></div>`;
+          scrollChatToBottom();
+          return true;
+        }
+        if (data.mode === 'fast_qa') {
+          aiMsg.innerHTML = buildFastQACardHtml(data.fast_qa);
+          scrollChatToBottom();
+          return true;
+        }
         if (data.status === 'conflict') {
           const c = data.recommendation?.conflict_info || {};
           aiMsg.innerHTML = `
@@ -1681,18 +1824,21 @@
         ? `<span style="color:#f87171;">-${pm.hit_points} 分</span>`
         : '<span style="color:#34d399;">免扣分</span>';
 
-      const altsHtml = (rec.alternatives || []).length
-        ? `<div class="alts-section">
-            <div class="muted" style="font-weight:650;">备选方案对比</div>
-            ${rec.alternatives.map(a => `
-              <div class="alt-card">
-                <div class="alt-head">
-                  <span class="badge">${escapeHtml(actionLabel(a.action_type))}</span>
-                  <span>${escapeHtml(a.summary)}</span>
-                </div>
-                <div class="alt-reason">不选原因：${escapeHtml(a.why_not_primary)}</div>
-              </div>`).join('')}
-          </div>`
+      const altsList = rec.alternatives || [];
+      const altsHtml = altsList.length
+        ? `<details class="alts-collapse">
+            <summary>查看备选方案对比（${altsList.length} 个）</summary>
+            <div class="alts-section">
+              ${altsList.map(a => `
+                <div class="alt-card">
+                  <div class="alt-head">
+                    <span class="badge">${escapeHtml(actionLabel(a.action_type))}</span>
+                    <span>${escapeHtml(a.summary)}</span>
+                  </div>
+                  <div class="alt-reason">不选原因：${escapeHtml(a.why_not_primary)}</div>
+                </div>`).join('')}
+            </div>
+          </details>`
         : '';
 
       const restoredTag = isRestored

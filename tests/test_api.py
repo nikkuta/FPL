@@ -294,3 +294,57 @@ def test_dotenv_loader_and_per_gw_history_dedup_and_latest_run(tmp_path: Path, m
     assert s2["history"][0]["user_action"] == "adopted_hold"
 
 
+def test_v15_sse_oos_and_fast_qa_do_not_persist_to_db(tmp_path: Path) -> None:
+    app = _make_test_app(
+        tmp_path,
+        llm_responses=[
+            LLMResponse(
+                content=json.dumps(
+                    {
+                        "qa_type": "captain",
+                        "answer": "本轮推荐 Salah 担任队长，Haaland 担任副队长。",
+                        "highlights": [
+                            {"label": "推荐队长", "value": "Salah", "note": "主场赛程最佳"}
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_calls=[],
+            )
+        ],
+    )
+    db = app.state.storage
+    client = TestClient(app)
+    client.post("/api/snapshot", json={"team_id_or_url": "", "demo": True})
+
+    # 1. Greeting -> oos mode, no DB row
+    ev_oos = _parse_sse(
+        client.post(
+            "/api/agent/run",
+            json={"team_id": 999001, "demo": True, "user_constraints": "你好"},
+        ).text
+    )
+    assert ev_oos[-1][0] == "final"
+    assert ev_oos[-1][1]["mode"] == "oos"
+    assert "One Move" in ev_oos[-1][1]["reply"]
+    assert db.list_decision_runs(999001) == []
+
+    # 2. Explicit intent_hint="fast_qa" -> fast_qa mode, no DB row
+    ev_qa = _parse_sse(
+        client.post(
+            "/api/agent/run",
+            json={
+                "team_id": 999001,
+                "demo": True,
+                "user_constraints": "谁当队长最稳？",
+                "intent_hint": "fast_qa",
+            },
+        ).text
+    )
+    assert ev_qa[-1][0] == "final"
+    assert ev_qa[-1][1]["mode"] == "fast_qa"
+    assert ev_qa[-1][1]["fast_qa"]["qa_type"] == "captain"
+    assert db.list_decision_runs(999001) == []
+
+
+

@@ -28,7 +28,7 @@ SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前
    - 若用户粘贴新闻指出某球员受伤/轮休，在调用 `suggest_best_lineup` 与 `simulate_and_validate_move` 时均须将其加入 `exclude_player_ids` 重排首发与队长；
    - 若用户约束互相冲突导致多次尝试均无合法解，严禁拼凑非法方案，必须返回 `status="conflict"`，说明冲突原因并给出 1~2 条放宽建议。
 6. **高效收敛（防超步数）**：每次推演最多试算 2～3 个候选方案，拿到 `simulate_and_validate_move`（`valid=true`）结果后立即停止调工具并交卷，不要反复对比超过 8 步。
-7. **面向玩家说人话（零代码黑话 & 统一英文简称）**：`headline`、`reason_summary`、`diagnosis`、`alternatives` 均直接展示给真实 FPL 玩家，必须用自然、简洁、有足球味的中文表达，**严禁出现 `valid=true`、`transfer_1`、`lineup_only`、`hold`、`到此停止`、工具函数名或 JSON 字段名等内部开发术语**；**所有球员名必须统一使用工具/快照中的官方英文简称（如 `Haaland`、`Wirtz`、`Tavernier`、`Le Fée`），严禁自行音译成中文或中英混用**，方便玩家对照球场图和去官网搜人。
+7. **面向玩家说人话（零代码黑话 & 统一英文简称 & 精炼输出）**：`headline`、`reason_summary`、`diagnosis`、`alternatives` 均直接展示给真实 FPL 玩家，必须用自然、简洁、有足球味的中文表达，**严禁出现 `valid=true`、`transfer_1`、`lineup_only`、`hold`、`到此停止`、工具函数名或 JSON 字段名等内部开发术语**；**所有球员名必须统一使用工具/快照中的官方英文简称（如 `Haaland`、`Wirtz`、`Tavernier`、`Le Fée`），严禁自行音译成中文或中英混用**。`reason_summary` 控制在 2～3 句精炼结论，`diagnosis` 控制在 2～3 条核心要点，**严禁逐个念出 15 人完整名单**。
 8. **最终交卷格式**：停止调工具后，必须直接输出符合以下结构的纯 JSON（不要输出 JSON 之外的多余文字）：
 {
   "status": "ok" | "conflict",
@@ -43,7 +43,7 @@ SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前
     "captain_name": "队长简称",
     "vice_captain_name": "副队长简称",
     "headline": "一句话行动建议标题（自然中文，不含代码术语）",
-    "reason_summary": "简明扼要的拍板理由（自然中文，不含 valid=true 等术语）"
+    "reason_summary": "2~3句简明扼要的拍板理由（自然中文，不含 valid=true 等术语）"
   },
   "alternatives": [
     {
@@ -63,6 +63,9 @@ SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前
 # ---------------------------------------------------------------------------
 # Output & Trace Schemas
 # ---------------------------------------------------------------------------
+
+IntentMode = Literal["oos", "fast_qa", "decision"]
+IntentHint = Literal["auto", "fast_qa", "decision"]
 
 
 class PrimaryMove(BaseModel):
@@ -97,6 +100,19 @@ class AgentOutputPayload(BaseModel):
     conflict_info: ConflictInfo | None = None
 
 
+class FastQAHighlight(BaseModel):
+    label: str
+    value: str
+    note: str = ""
+
+
+class FastQAPayload(BaseModel):
+    qa_type: Literal["captain", "lineup", "player_info"]
+    answer: str
+    highlights: list[FastQAHighlight] = Field(default_factory=list)
+    suggested_lineup: dict[str, Any] | None = None
+
+
 class TraceStep(BaseModel):
     step: int
     event_type: Literal[
@@ -110,8 +126,11 @@ class TraceStep(BaseModel):
 
 class AgentRunResult(BaseModel):
     status: Literal["ok", "conflict", "error"]
+    mode: IntentMode = "decision"
     recommendation: AgentOutputPayload | None = None
     validated_move_detail: dict[str, Any] | None = None
+    fast_qa: FastQAPayload | None = None
+    oos_reply: str | None = None
     reasoning_trace: list[TraceStep] = Field(default_factory=list)
     error_message: str | None = None
 
@@ -543,3 +562,330 @@ async def run_decision_agent(
     trace.append(err_step)
     await _emit(on_event, err_step)
     return AgentRunResult(status="error", reasoning_trace=trace, error_message=limit_msg)
+
+
+# ---------------------------------------------------------------------------
+# V1.5: 3-Way Hybrid Intent Router & Isolated Fast QA Path
+# ---------------------------------------------------------------------------
+
+MAX_FAST_QA_STEPS = 3
+
+FAST_QA_ALLOWED_TOOLS = frozenset(
+    {"get_player_detail", "suggest_best_lineup", "evaluate_hold_baseline"}
+)
+
+FAST_QA_TOOLS_SCHEMA: list[dict[str, Any]] = [
+    t for t in OPENAI_TOOLS_SCHEMA if t.get("function", {}).get("name") in FAST_QA_ALLOWED_TOOLS
+]
+
+_GREETING_RE = re.compile(
+    r"^(你好|您好|哈喽|嗨|hi|hello|hey|在吗|在不在|你是谁|你能做什么|你能干嘛|干嘛的|测试|test)[!！?？。.~\s]*$",
+    re.IGNORECASE,
+)
+
+OOS_GREETING_REPLY = (
+    "你好！我是 **One Move** FPL 赛前决策助手。我可以帮你：\n"
+    "1. 做本周全队体检并对比“不动 vs 转会”收益；\n"
+    "2. 对比正副队长人选或排定当前 15 人最强首发与替补顺位；\n"
+    "3. 查询球员近况与未来 3 轮赛程。"
+)
+
+OOS_OUT_OF_SCOPE_REPLY = (
+    "我专注于英超 FPL 阵容、队长与转会决策，暂不支持其他领域问题。"
+    "如果你想查某位英超球员、排本周首发或评估转会方案，随时告诉我！"
+)
+
+ROUTER_SYSTEM_PROMPT = """你是 FPL 决策台的意图分类器。请根据用户输入判断它属于以下哪一类，并只输出纯 JSON：
+{"intent": "oos" | "fast_qa" | "decision"}
+
+分类标准（核心分界线：是否涉及改变现有 15 人名单 / 动钱 / 动免费转会名额）：
+1. "oos"：与英超 FPL 无关的闲聊、写文案/代码、天气、其他运动、无意义字符。
+2. "fast_qa"：现有 15 人不变的只读问答——问谁当队长、排当前首发与替补顺位、查询/对比某个球员近况与赛程（明确说“不买人”也算此类）。
+3. "decision"：涉及买人、卖人、换人、转会预算、-4 扣分、伤停替换应对、评估本周“不动还是转会”值不值，或边界模糊的足球问题（宁可保守选 decision）。"""
+
+FAST_QA_SYSTEM_PROMPT = """你是 **One Move** 的 FPL 轻量问答助手（只读模式）。
+严格遵守以下 5 条规则：
+1. **只读边界**：你只能基于当前 15 人与球员查询工具回答问题，**严禁推荐任何买人/卖人/转会操作**。若用户表达想买卖换人，请简短提示他直接发起全队体检或转会推演。
+2. **按需调工具（最多 3 步）**：
+   - 问队长对比或排首发/替补顺位：优先调用 `suggest_best_lineup`，必要时再调 `get_player_detail`；
+   - 查具体球员近况/赛程：调用 `get_player_detail`。
+3. **统一英文简称**：所有球员名必须使用工具返回的官方英文简称（如 `Haaland`、`Wirtz`、`Palmer`），严禁自行音译成中文。
+4. **精炼输出**：`answer` 控制在 2～3 句直给核心结论，**严禁逐个念出 15 人完整名单**。
+5. **输出纯 JSON**（不要输出 JSON 之外的多余文字）：
+{
+  "qa_type": "captain" | "lineup" | "player_info",
+  "answer": "2~3句核心结论（自然中文，统一英文球员简称）",
+  "highlights": [
+    {"label": "简短标签如 推荐队长/替补顺位", "value": "核心值", "note": "一句话依据"}
+  ]
+}"""
+
+
+async def classify_intent(
+    user_text: str,
+    *,
+    intent_hint: IntentHint = "auto",
+    llm_client: LLMClient | None = None,
+) -> tuple[IntentMode, str, bool]:
+    """Return (mode, reason, is_greeting) using 2-tier hybrid routing."""
+    if intent_hint in ("fast_qa", "decision"):
+        return intent_hint, "快捷指令直达", False
+
+    cleaned = user_text.strip()
+    if not cleaned:
+        return "decision", "全队体检默认进入重决策轨", False
+
+    if _GREETING_RE.match(cleaned):
+        return "oos", "问候语 0ms 秒回", True
+
+    if llm_client is None:
+        return "decision", "未提供分类器，保守进入重决策轨", False
+
+    try:
+        resp = await llm_client.complete(
+            [
+                {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
+                {"role": "user", "content": cleaned},
+            ],
+            [],
+        )
+        raw = _extract_json_text(resp.content or "")
+        parsed = json.loads(raw)
+        intent = parsed.get("intent") if isinstance(parsed, dict) else None
+        if intent in ("oos", "fast_qa", "decision"):
+            return intent, "轻分类识别", False
+    except Exception:
+        pass
+
+    return "decision", "轻分类异常，保守降级重决策轨", False
+
+
+async def run_fast_qa(
+    bundle: SnapshotBundle,
+    *,
+    llm_client: LLMClient | None = None,
+    user_query: str,
+    on_event: EventCallback | None = None,
+) -> AgentRunResult:
+    """Bounded read-only Fast QA path (max 3 steps, no transfer tools, no DB write)."""
+    trace: list[TraceStep] = []
+    try:
+        client: LLMClient = llm_client or OpenAICompatibleClient()
+    except LLMClientError as exc:
+        err_step = TraceStep(step=0, event_type="error", message=exc.message)
+        trace.append(err_step)
+        await _emit(on_event, err_step)
+        return AgentRunResult(status="error", mode="fast_qa", reasoning_trace=trace, error_message=exc.message)
+
+    toolbox = FPLToolbox(bundle)
+    snap = bundle.snapshot
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": FAST_QA_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"当前球队第 {snap.gw} 轮（GW{snap.gw}）15 人名单快照：\n"
+                f"{snap.model_dump_json(indent=2)}\n\n"
+                f"用户问题：{user_query.strip()}"
+            ),
+        },
+    ]
+
+    latest_lineup: dict[str, Any] | None = None
+    last_raw_content: str = ""
+
+    qa_call_labels = {
+        "get_player_detail": "正在查询球员近况与未来赛程…",
+        "suggest_best_lineup": "正在计算当前阵容最优首发与队长…",
+        "evaluate_hold_baseline": "正在评估当前阵容基准状态…",
+    }
+
+    for step_idx in range(1, MAX_FAST_QA_STEPS + 1):
+        think_step = TraceStep(
+            step=step_idx,
+            event_type="thinking",
+            message=f"正在快速查询并整理结论（第 {step_idx} 步）…",
+        )
+        trace.append(think_step)
+        await _emit(on_event, think_step)
+
+        try:
+            response = await client.complete(messages, FAST_QA_TOOLS_SCHEMA)
+        except LLMClientError as exc:
+            err_step = TraceStep(step=step_idx, event_type="error", message=exc.message)
+            trace.append(err_step)
+            await _emit(on_event, err_step)
+            return AgentRunResult(status="error", mode="fast_qa", reasoning_trace=trace, error_message=exc.message)
+
+        if response.tool_calls:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": response.content or "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for tc in response.tool_calls
+                    ],
+                }
+            )
+            for tc in response.tool_calls:
+                call_step = TraceStep(
+                    step=step_idx,
+                    event_type="tool_call",
+                    message=qa_call_labels.get(tc.name, f"正在查询 {tc.name}…"),
+                    tool_name=tc.name,
+                    arguments=tc.arguments,
+                )
+                trace.append(call_step)
+                await _emit(on_event, call_step)
+
+                if tc.name not in FAST_QA_ALLOWED_TOOLS:
+                    tool_result: dict[str, Any] = {
+                        "ok": False,
+                        "error": "只读问答模式不支持转会模拟或搜索工具，请仅基于现有阵容回答。",
+                    }
+                else:
+                    tool_result = toolbox.execute(tc.name, tc.arguments)
+                    if tc.name == "suggest_best_lineup" and "starters" in tool_result:
+                        latest_lineup = tool_result
+
+                res_step = TraceStep(
+                    step=step_idx,
+                    event_type="tool_result",
+                    message=f"已完成 {tc.name}",
+                    tool_name=tc.name,
+                )
+                trace.append(res_step)
+                await _emit(on_event, res_step)
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(tool_result, ensure_ascii=False),
+                    }
+                )
+            continue
+
+        last_raw_content = (response.content or "").strip()
+        try:
+            parsed = json.loads(_extract_json_text(last_raw_content))
+            payload = FastQAPayload.model_validate(parsed)
+            if payload.qa_type == "lineup" and latest_lineup is not None:
+                payload.suggested_lineup = latest_lineup
+            final_step = TraceStep(step=step_idx, event_type="final", message="轻问答已生成结果。")
+            trace.append(final_step)
+            await _emit(on_event, final_step)
+            return AgentRunResult(
+                status="ok",
+                mode="fast_qa",
+                fast_qa=payload,
+                reasoning_trace=trace,
+            )
+        except (json.JSONDecodeError, ValidationError):
+            # Graceful text fallback rather than failing the lightweight QA turn
+            if last_raw_content:
+                fallback_qa = FastQAPayload(
+                    qa_type="lineup" if latest_lineup else "player_info",
+                    answer=last_raw_content,
+                    highlights=[],
+                    suggested_lineup=latest_lineup,
+                )
+                return AgentRunResult(
+                    status="ok",
+                    mode="fast_qa",
+                    fast_qa=fallback_qa,
+                    reasoning_trace=trace,
+                )
+
+    # Graceful degradation if max steps reached after tool calls
+    if latest_lineup is not None:
+        cap_name = (latest_lineup.get("captain") or {}).get("name", "-")
+        vc_name = (latest_lineup.get("vice_captain") or {}).get("name", "-")
+        fallback_qa = FastQAPayload(
+            qa_type="lineup",
+            answer=f"已为你排出当前 15 人最优首发与替补顺位，推荐队长 {cap_name}（副队长 {vc_name}），可在左侧球场直接预览。",
+            highlights=[
+                FastQAHighlight(label="推荐正/副队长", value=f"{cap_name} / {vc_name}", note="基于现有阵容预期得分"),
+            ],
+            suggested_lineup=latest_lineup,
+        )
+        return AgentRunResult(status="ok", mode="fast_qa", fast_qa=fallback_qa, reasoning_trace=trace)
+
+    err_msg = last_raw_content or "轻问答未能收敛，请换个问法或直接发起全队体检。"
+    return AgentRunResult(status="error", mode="fast_qa", reasoning_trace=trace, error_message=err_msg)
+
+
+async def run_routed_agent(
+    bundle: SnapshotBundle,
+    *,
+    llm_client: LLMClient | None = None,
+    router_client: LLMClient | None = None,
+    user_constraints: str = "",
+    pasted_news: str = "",
+    intent_hint: IntentHint = "auto",
+    previous_recommendation: AgentOutputPayload | None = None,
+    on_event: EventCallback | None = None,
+) -> AgentRunResult:
+    """V1.5 unified entrypoint: 3-way hybrid router -> OOS / Fast QA / Decision."""
+    if pasted_news.strip():
+        mode: IntentMode = "decision"
+        is_greeting = False
+    else:
+        resolved_router = router_client
+        if resolved_router is None and isinstance(llm_client, OpenAICompatibleClient):
+            resolved_router = llm_client
+        if (
+            resolved_router is None
+            and llm_client is None
+            and intent_hint == "auto"
+            and user_constraints.strip()
+            and not _GREETING_RE.match(user_constraints.strip())
+        ):
+            try:
+                resolved_router = OpenAICompatibleClient()
+            except LLMClientError:
+                resolved_router = None
+        mode, _, is_greeting = await classify_intent(
+            user_constraints,
+            intent_hint=intent_hint,
+            llm_client=resolved_router,
+        )
+
+    if mode == "oos":
+        reply = OOS_GREETING_REPLY if is_greeting else OOS_OUT_OF_SCOPE_REPLY
+        step = TraceStep(step=1, event_type="final", message="已完成引导回复。")
+        await _emit(on_event, step)
+        return AgentRunResult(
+            status="ok",
+            mode="oos",
+            oos_reply=reply,
+            reasoning_trace=[step],
+        )
+
+    if mode == "fast_qa":
+        return await run_fast_qa(
+            bundle,
+            llm_client=llm_client,
+            user_query=user_constraints,
+            on_event=on_event,
+        )
+
+    res = await run_decision_agent(
+        bundle,
+        llm_client=llm_client,
+        user_constraints=user_constraints,
+        pasted_news=pasted_news,
+        previous_recommendation=previous_recommendation,
+        on_event=on_event,
+    )
+    res.mode = "decision"
+    return res
+
