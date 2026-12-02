@@ -1595,7 +1595,12 @@
       const stream = document.getElementById('chatStream');
       if (stream.querySelector('.empty-state')) stream.innerHTML = '';
       state.lastRunId = null;
-      executeAgentTurn({ userPrompt: '', isFollowUp: false, intentHint: 'decision' });
+      executeAgentTurn({
+        userPrompt: '',
+        displayPrompt: '请帮我做本周全队体检，对比“不动”与转会方案',
+        isFollowUp: false,
+        intentHint: 'decision',
+      });
     }
 
     function quickAsk(text, intentHint = 'auto') {
@@ -1615,15 +1620,16 @@
       executeAgentTurn({ userPrompt: text, isFollowUp: true, intentHint: 'auto' });
     }
 
-    async function executeAgentTurn({ userPrompt, isFollowUp, intentHint = 'auto' }) {
+    async function executeAgentTurn({ userPrompt, displayPrompt = '', isFollowUp, intentHint = 'auto' }) {
       if (!state.teamId || state.isRunning) return;
       setRunning(true);
 
       const stream = document.getElementById('chatStream');
-      if (userPrompt) {
+      const bubbleText = displayPrompt || userPrompt;
+      if (bubbleText) {
         const uMsg = document.createElement('div');
         uMsg.className = 'msg-user';
-        uMsg.textContent = userPrompt;
+        uMsg.textContent = bubbleText;
         stream.appendChild(uMsg);
       }
 
