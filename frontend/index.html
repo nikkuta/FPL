@@ -1108,7 +1108,7 @@
           <div class="quick-pills">
             <button onclick="quickAsk('谁当队长最稳？对比一下前两名候选', 'fast_qa')">谁当队长最稳？</button>
             <button onclick="quickAsk('帮我排一下最强首发和替补顺位', 'fast_qa')">帮我排最强替补顺位</button>
-            <button onclick="quickAsk('算一下本周完全不动值不值，保留转会名额收益如何', 'decision')">算一下“不动”值不值</button>
+            <button onclick="quickAsk('算一下本周完全不动（不换人也不调阵）值不值，保留转会名额收益如何', 'decision')">算一下完全不动值不值</button>
             <button onclick="quickAsk('在不扣分的前提下，有哪些可行的转会方案？', 'decision')">不扣分能换谁？</button>
           </div>
           <div class="composer-box">
@@ -1125,7 +1125,7 @@
         <div class="panel-header">
           <div>
             <div class="panel-title">历史决策记录与赛后复盘</div>
-            <div class="muted">仅记录你明确确认采纳或决定不动的方案（每轮保留最新 1 条），完赛后自动对比实际得分与不动基线</div>
+            <div class="muted">仅记录你明确确认采纳或决定不动的方案（每轮保留最新 1 条），完赛后自动对比实际得分与原阵不动基线</div>
           </div>
           <button onclick="refreshHistoryOnly()">刷新记录</button>
         </div>
@@ -1140,8 +1140,8 @@
     const ACTION_LABELS = {
       transfer_1: '单笔转会',
       transfer_2: '双笔转会',
-      lineup_only: '仅调首发与队长',
-      hold: '本周不动',
+      lineup_only: '不买人 · 仅调首发与队长',
+      hold: '完全不动',
     };
 
     const CHIP_LABELS = {
@@ -1351,7 +1351,7 @@
             ? ` ｜ 全服均分 ${rv.gw_average_points} 分（${rv.delta_vs_average >= 0 ? '+' : ''}${rv.delta_vs_average} 分）`
             : '';
           document.getElementById('reviewBannerText').textContent =
-            `📊 上轮 GW${rv.gw} 自动复盘完成：实际 ${rv.actual_points} 分 ｜ 不动基线 ${rv.hold_baseline_points} 分（${sign}${rv.delta} 分）${avgPart}`;
+            `📊 上轮 GW${rv.gw} 自动复盘完成：实际 ${rv.actual_points} 分 ｜ 原阵不动基线 ${rv.hold_baseline_points} 分（${sign}${rv.delta} 分）${avgPart}`;
           document.getElementById('reviewBanner').classList.remove('hidden');
         } else {
           document.getElementById('reviewBanner').classList.add('hidden');
@@ -1872,12 +1872,12 @@
       const isHoldPrimary = pm.action_type === 'hold';
       const hitlButtonsHtml = isHoldPrimary
         ? `
-            <button class="hitl-btn primary ${curAction === 'adopted_hold' ? 'is-selected' : ''}" data-action="adopted_hold" onclick="confirmDecision('${runId}', 'adopted_hold')">采纳：本周不动</button>
+            <button class="hitl-btn primary ${curAction === 'adopted_hold' ? 'is-selected' : ''}" data-action="adopted_hold" onclick="confirmDecision('${runId}', 'adopted_hold')">采纳：完全不动</button>
             <button class="hitl-btn ghost ${curAction === 'ignored' ? 'is-selected' : ''}" data-action="ignored" onclick="confirmDecision('${runId}', 'ignored')">暂不采纳</button>
           `
         : `
             <button class="hitl-btn primary ${curAction === 'adopted_move' ? 'is-selected' : ''}" data-action="adopted_move" onclick="confirmDecision('${runId}', 'adopted_move')">我已采纳并去官网操作</button>
-            <button class="hitl-btn ${curAction === 'adopted_hold' ? 'is-selected' : ''}" data-action="adopted_hold" onclick="confirmDecision('${runId}', 'adopted_hold')">我决定本周不动</button>
+            <button class="hitl-btn ${curAction === 'adopted_hold' ? 'is-selected' : ''}" data-action="adopted_hold" onclick="confirmDecision('${runId}', 'adopted_hold')">我决定完全不动</button>
             <button class="hitl-btn ghost ${curAction === 'ignored' ? 'is-selected' : ''}" data-action="ignored" onclick="confirmDecision('${runId}', 'ignored')">暂不采纳</button>
           `;
 
