@@ -182,9 +182,28 @@
 
     /* Main Container */
     .container {
+      width: 100%;
       max-width: 1440px;
       margin: 0 auto;
-      padding: 16px 20px 28px;
+      padding: 14px 20px 16px;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    @media (min-width: 1121px) {
+      html, body {
+        height: 100vh;
+        overflow: hidden;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+      }
+      header {
+        flex-shrink: 0;
+      }
     }
 
     .banner {
@@ -192,24 +211,33 @@
       border: 1px solid rgba(16, 185, 129, 0.35);
       border-radius: var(--radius-md);
       padding: 10px 16px;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
       display: flex;
       justify-content: space-between;
       align-items: center;
       gap: 12px;
       font-size: 13.5px;
+      flex-shrink: 0;
     }
     .hidden { display: none !important; }
 
-    /* Equal-Height Two-Column Workbench (Independent Scroll Containers) */
+    /* Equal-Height Two-Column Workbench (Zero Outer Overflow on Desktop) */
     .workbench-grid {
+      flex: 1;
+      min-height: 0;
       display: grid;
       grid-template-columns: minmax(560px, 1.05fr) minmax(460px, 1fr);
       gap: 18px;
       align-items: stretch;
     }
+    #viewHistory {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+    }
     @media (max-width: 1120px) {
-      .workbench-grid { grid-template-columns: 1fr; }
+      .workbench-grid { grid-template-columns: 1fr; flex: none; }
+      #viewHistory { overflow-y: visible; }
     }
 
     .panel {
@@ -224,8 +252,8 @@
     }
     .squad-panel,
     .chat-panel {
-      height: calc(100vh - 96px);
-      min-height: 640px;
+      height: 100%;
+      min-height: 0;
     }
     .squad-panel {
       overflow-y: auto;
@@ -235,7 +263,7 @@
       overflow: hidden;
     }
     @media (max-width: 1120px) {
-      .squad-panel { height: auto; min-height: 0; overflow-y: visible; }
+      .squad-panel { height: auto; overflow-y: visible; }
       .chat-panel { height: 740px; min-height: 540px; }
     }
 
@@ -705,14 +733,14 @@
     }
     .alt-head {
       display: flex;
+      flex-direction: column;
       align-items: flex-start;
-      gap: 8px;
+      gap: 6px;
       font-weight: 650;
       line-height: 1.5;
     }
     .alt-head .badge {
       flex-shrink: 0;
-      margin-top: 2px;
     }
     .alt-reason {
       color: var(--muted);
@@ -1653,11 +1681,6 @@
         ? `<span style="color:#f87171;">-${pm.hit_points} 分</span>`
         : '<span style="color:#34d399;">免扣分</span>';
 
-      const traceItems = (data.reasoning_trace || [])
-        .filter(s => s.event_type === 'tool_result' || s.event_type === 'guardrail_retry' || s.event_type === 'final')
-        .map(s => `<div>• ${escapeHtml(s.message)}</div>`)
-        .join('');
-
       const altsHtml = (rec.alternatives || []).length
         ? `<div class="alts-section">
             <div class="muted" style="font-weight:650;">备选方案对比</div>
@@ -1730,11 +1753,6 @@
           <ul class="diag-list">
             ${(rec.diagnosis || []).map(d => `<li>${escapeHtml(d)}</li>`).join('')}
           </ul>
-
-          <details class="trace-details">
-            <summary>查看 AI 推理过程（已完成规则核验与基线对比）</summary>
-            <div class="trace-list">${traceItems || '<div>已完成本次决策核验</div>'}</div>
-          </details>
 
           <div class="hitl-bar" id="hitlBar-${runId}">
             ${hitlButtonsHtml}
