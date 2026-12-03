@@ -347,4 +347,143 @@ def test_v15_sse_oos_and_fast_qa_do_not_persist_to_db(tmp_path: Path) -> None:
     assert db.list_decision_runs(999001) == []
 
 
+def test_v2_intel_snapshot_refresh_and_agent_injection(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from backend.intel import IntelRefreshResult
+    from backend.models import IntelItem, IntelRunMeta
+    from backend.tools import FPLToolbox
+
+    db = SQLiteStorage(tmp_path / "intel_api.db")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    saka_item = IntelItem(
+        gw=12,
+        player_id=8,
+        player_name="Saka",
+        team="ARS",
+        signal_type="injury",
+        risk_level="medium",
+        summary_zh="训练轻微磕碰，赛前再评估",
+        evidence_snippet="Saka had a slight knock in training.",
+        source_name="Sky Sports",
+        article_title="Arsenal team news",
+        article_url="https://www.skysports.com/football/news/saka-knock",
+        published_at=now_iso,
+        confidence="high",
+    )
+    palmer_item = IntelItem(
+        gw=12,
+        player_id=16,  # Not in demo squad -> must NOT be dumped in squad_intel
+        player_name="Palmer",
+        team="CHE",
+        signal_type="rotation",
+        risk_level="low",
+        summary_zh="常规体能管理",
+        evidence_snippet="Palmer managed minutes.",
+        source_name="Sky Sports",
+        article_title="Chelsea news",
+        article_url="https://www.skysports.com/football/news/palmer",
+        published_at=now_iso,
+        confidence="medium",
+    )
+    meta = IntelRunMeta(
+        gw=12,
+        fetched_at=now_iso,
+        ttl_seconds=21600,
+        status="ok",
+        sources_ok=["Sky Sports"],
+        raw_count=10,
+        filtered_count=2,
+        extracted_count=2,
+    )
+
+    force_calls = 0
+
+    async def fake_refresher(**kwargs) -> IntelRefreshResult:
+        nonlocal force_calls
+        is_force = bool(kwargs.get("force_refresh"))
+        if is_force:
+            force_calls += 1
+        db.upsert_intel_items([saka_item, palmer_item])
+        db.save_intel_run(meta)
+        return IntelRefreshResult(
+            items=[saka_item, palmer_item],
+            meta=meta,
+            from_cache=False,
+            cooldown_hit=(is_force and force_calls > 1),
+        )
+
+    async def fake_fetch(team_id_or_url, *, demo: bool = False):
+        return load_demo_snapshot()
+
+    captured_prompts: list[str] = []
+
+    class CapturingFastQALLM:
+        async def complete(self, messages, tools):
+            captured_prompts.append(messages[-1]["content"])
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "qa_type": "captain",
+                        "answer": "据 Sky Sports 报道 Saka 训练轻伤待评估，队长更稳妥选 Salah。",
+                        "highlights": [{"label": "推荐队长", "value": "Salah", "note": "稳妥"}],
+                    },
+                    ensure_ascii=False,
+                ),
+                tool_calls=[],
+            )
+
+    app = create_app(
+        storage=db,
+        snapshot_fetcher=fake_fetch,
+        llm_client_factory=lambda: CapturingFastQALLM(),
+        intel_refresher=fake_refresher,
+        enable_auto_intel=True,
+    )
+    client = TestClient(app)
+
+    # 1. /api/snapshot returns squad_intel (only Saka id=8, NOT out-of-squad Palmer id=16)
+    snap_resp = client.post("/api/snapshot", json={"team_id_or_url": "999001", "demo": False})
+    assert snap_resp.status_code == 200
+    snap_data = snap_resp.json()
+    assert "8" in snap_data["squad_intel"]
+    assert "16" not in snap_data["squad_intel"]
+    assert snap_data["intel_meta"]["status"] == "ok"
+
+    # 2. /api/intel/refresh works & returns cooldown message when hit
+    ref1 = client.post("/api/intel/refresh", json={"team_id": 999001, "demo": False}).json()
+    assert ref1["cooldown_hit"] is False
+    assert "队内命中 1 条" in ref1["message"]
+
+    ref2 = client.post("/api/intel/refresh", json={"team_id": 999001, "demo": False}).json()
+    assert ref2["cooldown_hit"] is True
+    assert "5 分钟" in ref2["message"]
+
+    # 3. /api/agent/run injects squad-only intel into prompt without leaking Palmer
+    ev_qa = _parse_sse(
+        client.post(
+            "/api/agent/run",
+            json={
+                "team_id": 999001,
+                "demo": False,
+                "user_constraints": "谁当队长最稳？",
+                "intent_hint": "fast_qa",
+            },
+        ).text
+    )
+    assert ev_qa[-1][0] == "final"
+    assert len(captured_prompts) == 1
+    assert "Saka" in captured_prompts[0]
+    assert "Sky Sports" in captured_prompts[0]
+    assert "常规体能管理" not in captured_prompts[0]
+
+    # 4. Toolbox surfaces intel_alert in evaluate_hold_baseline pain_points without changing xPts
+    bundle = load_demo_snapshot()
+    tb_with_intel = FPLToolbox(bundle, intel_by_player_id={8: saka_item})
+    tb_plain = FPLToolbox(bundle)
+    assert tb_with_intel.expected_pts(8) == tb_plain.expected_pts(8)
+    baseline = tb_with_intel.evaluate_hold_baseline()
+    assert any("Sky Sports" in p and "Saka" in p for p in baseline["pain_points"])
+
+
+
 

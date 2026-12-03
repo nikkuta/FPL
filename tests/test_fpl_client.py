@@ -211,3 +211,54 @@ def test_fetch_team_snapshot_503_and_timeout() -> None:
 def test_build_snapshot_bundle_missing_fields_raises_data_error() -> None:
     with pytest.raises(FPLDataError):
         build_snapshot_bundle({}, [], {}, {}, [], {})
+
+
+def test_build_snapshot_bundle_parses_official_role_xgi_and_deadline() -> None:
+    bootstrap = _load_json("demo_bootstrap.json")
+    fixtures = _load_json("demo_fixtures.json")
+    entry = _load_json("demo_entry.json")
+    history = _load_json("demo_history.json")
+    transfers = _load_json("demo_transfers.json")
+    picks = _load_json("demo_picks.json")
+
+    for ev in bootstrap["events"]:
+        if ev.get("is_next"):
+            ev["deadline_time"] = "2026-12-05T11:00:00Z"
+
+    for el in bootstrap["elements"]:
+        if el["id"] == 8:  # Saka
+            el["penalties_order"] = 1
+            el["corners_and_indirect_freekicks_order"] = 1
+            el["direct_freekicks_order"] = 2
+            el["expected_goal_involvements_per_90"] = "0.85"
+            el["starts_per_90"] = "0.95"
+            el["news_added"] = "2026-12-03T10:00:00Z"
+        elif el["id"] == 10:  # Mbeumo: malformed/empty optional values should gracefully fallback
+            el["penalties_order"] = ""
+            el["corners_and_indirect_freekicks_order"] = "invalid"
+            el["expected_goal_involvements_per_90"] = None
+            el["starts_per_90"] = ""
+
+    bundle = build_snapshot_bundle(bootstrap, fixtures, entry, history, transfers, picks)
+    assert bundle.snapshot.deadline_time == "2026-12-05T11:00:00Z"
+    assert bundle.universe.deadline_time == "2026-12-05T11:00:00Z"
+
+    saka_u = bundle.universe.players[8]
+    assert saka_u.penalties_order == 1
+    assert saka_u.corners_order == 1
+    assert saka_u.direct_freekicks_order == 2
+    assert saka_u.xgi_per_90 == 0.85
+    assert saka_u.starts_per_90 == 0.95
+    assert saka_u.news_added == "2026-12-03T10:00:00Z"
+    assert saka_u.role_tags == ["头号点球手", "主罚角球"]
+
+    saka_s = next(p for p in bundle.snapshot.players if p.id == 8)
+    assert saka_s.role_tags == ["头号点球手", "主罚角球"]
+    assert saka_s.xgi_per_90 == 0.85
+
+    mbeumo_u = bundle.universe.players[10]
+    assert mbeumo_u.penalties_order is None
+    assert mbeumo_u.corners_order is None
+    assert mbeumo_u.xgi_per_90 == 0.0
+    assert mbeumo_u.role_tags == []
+

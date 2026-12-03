@@ -298,3 +298,155 @@ def test_b04_single_confirmed_per_gw_and_skip_pending_auto_review(tmp_path: Path
     )
     assert [rv.run_id for rv in reviews] == ["run-a"]
 
+
+# ---------------------------------------------------------------------------
+# 4. V2.0 Step 2: GW Intel Cache & Deadline-Aware TTL
+# ---------------------------------------------------------------------------
+
+
+def test_intel_dynamic_ttl_freshness_and_manual_cooldown() -> None:
+    from datetime import datetime, timezone
+    from backend.models import IntelRunMeta
+    from backend.storage import (
+        INTEL_TTL_NORMAL_SECONDS,
+        INTEL_TTL_PRE_DEADLINE_SECONDS,
+        compute_intel_ttl_seconds,
+        is_in_manual_refresh_cooldown,
+        is_intel_run_fresh,
+    )
+
+    deadline = "2026-12-05T11:00:00Z"
+
+    # 30 hours before deadline -> 6h TTL
+    now_normal = datetime(2026, 12, 4, 5, 0, tzinfo=timezone.utc)
+    assert compute_intel_ttl_seconds(deadline, now=now_normal) == INTEL_TTL_NORMAL_SECONDS
+
+    # 10 hours before deadline -> 2h TTL
+    now_pre = datetime(2026, 12, 5, 1, 0, tzinfo=timezone.utc)
+    assert compute_intel_ttl_seconds(deadline, now=now_pre) == INTEL_TTL_PRE_DEADLINE_SECONDS
+
+    # Missing or invalid deadline safely falls back to 6h
+    assert compute_intel_ttl_seconds(None, now=now_pre) == INTEL_TTL_NORMAL_SECONDS
+    assert compute_intel_ttl_seconds("not-a-date", now=now_pre) == INTEL_TTL_NORMAL_SECONDS
+
+    # Run fetched 3h before now_pre: fresh under 6h, but stale under 2h pre-deadline window!
+    run = IntelRunMeta(
+        gw=15,
+        fetched_at="2026-12-04T22:00:00Z",
+        ttl_seconds=INTEL_TTL_NORMAL_SECONDS,
+        status="ok",
+    )
+    assert is_intel_run_fresh(run, deadline_time=None, now=now_pre) is True
+    assert is_intel_run_fresh(run, deadline_time=deadline, now=now_pre) is False
+
+    # Manual refresh cooldown: 2 min ago -> in cooldown; 6 min ago -> allowed
+    recent_run = IntelRunMeta(
+        gw=15,
+        fetched_at="2026-12-05T00:58:00Z",
+        ttl_seconds=INTEL_TTL_PRE_DEADLINE_SECONDS,
+        status="ok",
+    )
+    older_run = IntelRunMeta(
+        gw=15,
+        fetched_at="2026-12-05T00:54:00Z",
+        ttl_seconds=INTEL_TTL_PRE_DEADLINE_SECONDS,
+        status="ok",
+    )
+    assert is_in_manual_refresh_cooldown(recent_run, now=now_pre) is True
+    assert is_in_manual_refresh_cooldown(older_run, now=now_pre) is False
+
+
+def test_intel_incremental_upsert_latest_wins_and_72h_retention(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from backend.models import IntelItem, IntelRunMeta
+
+    db = SQLiteStorage(tmp_path / "intel.db")
+
+    meta = IntelRunMeta(
+        gw=15,
+        fetched_at="2026-12-04T15:00:00Z",
+        ttl_seconds=21600,
+        status="ok",
+        sources_ok=["Sky Sports", "Fantasy Football Scout"],
+        sources_failed=["BBC Sport: timeout"],
+        raw_count=60,
+        filtered_count=18,
+        extracted_count=2,
+    )
+    db.save_intel_run(meta)
+    loaded_meta = db.get_intel_run(15)
+    assert loaded_meta is not None
+    assert loaded_meta.sources_ok == ["Sky Sports", "Fantasy Football Scout"]
+    assert loaded_meta.sources_failed == ["BBC Sport: timeout"]
+
+    # Pass 1: Saka injured at 14:00
+    saka_injury = IntelItem(
+        gw=15,
+        player_id=8,
+        player_name="Saka",
+        team="ARS",
+        signal_type="injury",
+        risk_level="medium",
+        summary_zh="训练轻微磕碰，赛前再评估",
+        evidence_snippet="Saka suffered a slight knock in training.",
+        source_name="Sky Sports",
+        article_title="Arsenal team news",
+        article_url="https://www.skysports.com/football/news/1",
+        published_at="2026-12-04T14:00:00Z",
+        confidence="high",
+    )
+    assert db.upsert_intel_items([saka_injury]) == 1
+
+    # Pass 2: Next refresh only returns Haaland (17:30); Saka must NOT be lost!
+    haaland_rot = IntelItem(
+        gw=15,
+        player_id=14,
+        player_name="Haaland",
+        team="MCI",
+        signal_type="rotation",
+        risk_level="high",
+        summary_zh="周中踢满全场，本轮可能轮休",
+        evidence_snippet="Haaland could be rested after playing 90 minutes midweek.",
+        source_name="Fantasy Football Scout",
+        article_title="Man City press conference",
+        article_url="https://www.fantasyfootballscout.co.uk/2026/12/04/city",
+        published_at="2026-12-04T17:30:00Z",
+        confidence="medium",
+    )
+    assert db.upsert_intel_items([haaland_rot]) == 1
+
+    now = datetime(2026, 12, 4, 20, 0, tzinfo=timezone.utc)
+    items = db.list_intel_items(15, now=now)
+    assert {i.player_id for i in items} == {8, 14}
+
+    # Pass 3: Newer update for Saka (19:00 return) overwrites 14:00 injury
+    saka_return = saka_injury.model_copy(
+        update={
+            "signal_type": "return",
+            "risk_level": "low",
+            "summary_zh": "已参加赛前合练，预计可正常出战",
+            "published_at": "2026-12-04T19:00:00Z",
+        }
+    )
+    assert db.upsert_intel_items([saka_return]) == 1
+    by_pid = {i.player_id: i for i in db.list_intel_items(15, now=now)}
+    assert by_pid[8].signal_type == "return"
+    assert by_pid[8].risk_level == "low"
+
+    # Pass 4: Older stale report for Saka (15:00) must NOT overwrite newer 19:00 return
+    saka_older = saka_injury.model_copy(update={"published_at": "2026-12-04T15:00:00Z"})
+    assert db.upsert_intel_items([saka_older]) == 0
+    by_pid = {i.player_id: i for i in db.list_intel_items(15, now=now)}
+    assert by_pid[8].signal_type == "return"
+
+    # Pass 5: 72h retention window filters out expired items & isolates across GWs
+    old_item = saka_injury.model_copy(
+        update={"player_id": 9, "player_name": "Salah", "published_at": "2026-12-01T10:00:00Z"}
+    )
+    other_gw_item = saka_injury.model_copy(update={"gw": 14, "player_id": 99})
+    db.upsert_intel_items([old_item, other_gw_item])
+
+    active_gw15 = db.list_intel_items(15, retention_hours=72, now=now)
+    assert {i.player_id for i in active_gw15} == {8, 14}
+
+

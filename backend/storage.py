@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 
@@ -13,9 +13,15 @@ from pydantic import BaseModel, Field
 
 from backend.agent import AgentOutputPayload, AgentRunResult, TraceStep
 from backend.fpl_client import FPL_BASE_URL, FPLUpstreamError
-from backend.models import Position, TeamSnapshot
+from backend.models import IntelItem, IntelRunMeta, Position, TeamSnapshot
 
 UserAction = Literal["pending", "adopted_move", "adopted_hold", "ignored"]
+
+INTEL_TTL_NORMAL_SECONDS = 6 * 3600
+INTEL_TTL_PRE_DEADLINE_SECONDS = 2 * 3600
+INTEL_PRE_DEADLINE_WINDOW_SECONDS = 24 * 3600
+INTEL_RETENTION_HOURS = 72
+INTEL_MANUAL_REFRESH_COOLDOWN_SECONDS = 300
 
 
 class StorageError(Exception):
@@ -65,6 +71,74 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def compute_intel_ttl_seconds(
+    deadline_time: str | None,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Return dynamic refresh TTL: 2h within 24h of deadline, else 6h."""
+    deadline_dt = _parse_iso_utc(deadline_time)
+    if deadline_dt is None:
+        return INTEL_TTL_NORMAL_SECONDS
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    remaining = (deadline_dt - current).total_seconds()
+    if 0 < remaining <= INTEL_PRE_DEADLINE_WINDOW_SECONDS:
+        return INTEL_TTL_PRE_DEADLINE_SECONDS
+    return INTEL_TTL_NORMAL_SECONDS
+
+
+def is_intel_run_fresh(
+    run: IntelRunMeta | None,
+    deadline_time: str | None = None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Return True if the latest intel fetch is still within the active refresh interval."""
+    if run is None:
+        return False
+    fetched_dt = _parse_iso_utc(run.fetched_at)
+    if fetched_dt is None:
+        return False
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    active_ttl = compute_intel_ttl_seconds(deadline_time, now=current)
+    age = (current - fetched_dt).total_seconds()
+    return age < active_ttl
+
+
+def is_in_manual_refresh_cooldown(
+    run: IntelRunMeta | None,
+    *,
+    now: datetime | None = None,
+    cooldown_seconds: int = INTEL_MANUAL_REFRESH_COOLDOWN_SECONDS,
+) -> bool:
+    """Return True if the latest fetch occurred less than `cooldown_seconds` ago."""
+    if run is None:
+        return False
+    fetched_dt = _parse_iso_utc(run.fetched_at)
+    if fetched_dt is None:
+        return False
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    age = (current - fetched_dt).total_seconds()
+    return 0 <= age < cooldown_seconds
+
+
 def apply_calibration(
     snapshot: TeamSnapshot, calibration: TeamCalibration | None
 ) -> TeamSnapshot:
@@ -88,7 +162,7 @@ def apply_calibration(
 
 
 class SQLiteStorage:
-    """Single-file SQLite ledger for calibrations, decision runs, and reviews."""
+    """Single-file SQLite ledger for calibrations, decision runs, reviews, and GW intel cache."""
 
     def __init__(self, db_path: str | Path = "data/onemove.db") -> None:
         self.db_path = Path(db_path)
@@ -141,6 +215,39 @@ class SQLiteStorage:
                     bad_case_tag TEXT NOT NULL DEFAULT '',
                     reviewed_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS gw_intel_runs (
+                    gw INTEGER PRIMARY KEY,
+                    fetched_at TEXT NOT NULL,
+                    ttl_seconds INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    sources_ok TEXT NOT NULL DEFAULT '[]',
+                    sources_failed TEXT NOT NULL DEFAULT '[]',
+                    raw_count INTEGER NOT NULL DEFAULT 0,
+                    filtered_count INTEGER NOT NULL DEFAULT 0,
+                    extracted_count INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS gw_intel_items (
+                    gw INTEGER NOT NULL,
+                    player_id INTEGER NOT NULL,
+                    player_name TEXT NOT NULL,
+                    team TEXT NOT NULL,
+                    signal_type TEXT NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    summary_zh TEXT NOT NULL,
+                    evidence_snippet TEXT NOT NULL,
+                    source_name TEXT NOT NULL,
+                    article_title TEXT NOT NULL,
+                    article_url TEXT NOT NULL,
+                    published_at TEXT NOT NULL,
+                    confidence TEXT NOT NULL DEFAULT 'medium',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (gw, player_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_intel_gw_published
+                ON gw_intel_items (gw, published_at DESC);
                 """
             )
             cal_cols = {
@@ -454,6 +561,176 @@ class SQLiteStorage:
         review = self.get_review(run_id)
         assert review is not None
         return review
+
+    # ------------------------------------------------------------------
+    # Table 4 & 5: gw_intel_runs & gw_intel_items (V2.0 B-07)
+    # ------------------------------------------------------------------
+    def save_intel_run(self, meta: IntelRunMeta) -> IntelRunMeta:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO gw_intel_runs (
+                    gw, fetched_at, ttl_seconds, status,
+                    sources_ok, sources_failed,
+                    raw_count, filtered_count, extracted_count
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(gw) DO UPDATE SET
+                    fetched_at = excluded.fetched_at,
+                    ttl_seconds = excluded.ttl_seconds,
+                    status = excluded.status,
+                    sources_ok = excluded.sources_ok,
+                    sources_failed = excluded.sources_failed,
+                    raw_count = excluded.raw_count,
+                    filtered_count = excluded.filtered_count,
+                    extracted_count = excluded.extracted_count
+                """,
+                (
+                    meta.gw,
+                    meta.fetched_at,
+                    meta.ttl_seconds,
+                    meta.status,
+                    json.dumps(meta.sources_ok, ensure_ascii=False),
+                    json.dumps(meta.sources_failed, ensure_ascii=False),
+                    meta.raw_count,
+                    meta.filtered_count,
+                    meta.extracted_count,
+                ),
+            )
+        return meta
+
+    def get_intel_run(self, gw: int) -> IntelRunMeta | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM gw_intel_runs WHERE gw = ?", (gw,)).fetchone()
+        if row is None:
+            return None
+        return IntelRunMeta(
+            gw=int(row["gw"]),
+            fetched_at=row["fetched_at"],
+            ttl_seconds=int(row["ttl_seconds"]),
+            status=row["status"],
+            sources_ok=json.loads(row["sources_ok"] or "[]"),
+            sources_failed=json.loads(row["sources_failed"] or "[]"),
+            raw_count=int(row["raw_count"]),
+            filtered_count=int(row["filtered_count"]),
+            extracted_count=int(row["extracted_count"]),
+        )
+
+    def upsert_intel_items(self, items: list[IntelItem]) -> int:
+        """Incrementally merge intel items by (gw, player_id) without deleting other players.
+
+        If an item already exists for (gw, player_id), only overwrite when the incoming
+        `published_at` is newer than or equal to the stored `published_at`.
+        """
+        if not items:
+            return 0
+
+        written = 0
+        now_str = _now_iso()
+        with self._connect() as conn:
+            for item in items:
+                existing = conn.execute(
+                    "SELECT published_at FROM gw_intel_items WHERE gw = ? AND player_id = ?",
+                    (item.gw, item.player_id),
+                ).fetchone()
+                if existing is not None:
+                    existing_dt = _parse_iso_utc(existing["published_at"])
+                    incoming_dt = _parse_iso_utc(item.published_at)
+                    if existing_dt is not None and incoming_dt is not None:
+                        if incoming_dt < existing_dt:
+                            continue
+                    elif item.published_at < str(existing["published_at"]):
+                        continue
+
+                updated_at = item.updated_at or now_str
+                conn.execute(
+                    """
+                    INSERT INTO gw_intel_items (
+                        gw, player_id, player_name, team, signal_type, risk_level,
+                        summary_zh, evidence_snippet, source_name, article_title,
+                        article_url, published_at, confidence, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(gw, player_id) DO UPDATE SET
+                        player_name = excluded.player_name,
+                        team = excluded.team,
+                        signal_type = excluded.signal_type,
+                        risk_level = excluded.risk_level,
+                        summary_zh = excluded.summary_zh,
+                        evidence_snippet = excluded.evidence_snippet,
+                        source_name = excluded.source_name,
+                        article_title = excluded.article_title,
+                        article_url = excluded.article_url,
+                        published_at = excluded.published_at,
+                        confidence = excluded.confidence,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        item.gw,
+                        item.player_id,
+                        item.player_name,
+                        item.team,
+                        item.signal_type,
+                        item.risk_level,
+                        item.summary_zh,
+                        item.evidence_snippet,
+                        item.source_name,
+                        item.article_title,
+                        item.article_url,
+                        item.published_at,
+                        item.confidence,
+                        updated_at,
+                    ),
+                )
+                written += 1
+        return written
+
+    def list_intel_items(
+        self,
+        gw: int,
+        *,
+        retention_hours: int = INTEL_RETENTION_HOURS,
+        now: datetime | None = None,
+    ) -> list[IntelItem]:
+        """Return active intel items for `gw` within the retention window (default 72h)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM gw_intel_items
+                WHERE gw = ?
+                ORDER BY published_at DESC, player_id ASC
+                """,
+                (gw,),
+            ).fetchall()
+
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        cutoff = current - timedelta(hours=retention_hours)
+
+        result: list[IntelItem] = []
+        for row in rows:
+            pub_dt = _parse_iso_utc(row["published_at"])
+            if pub_dt is not None and pub_dt < cutoff:
+                continue
+            result.append(
+                IntelItem(
+                    gw=int(row["gw"]),
+                    player_id=int(row["player_id"]),
+                    player_name=row["player_name"],
+                    team=row["team"],
+                    signal_type=row["signal_type"],
+                    risk_level=row["risk_level"],
+                    summary_zh=row["summary_zh"],
+                    evidence_snippet=row["evidence_snippet"],
+                    source_name=row["source_name"],
+                    article_title=row["article_title"],
+                    article_url=row["article_url"],
+                    published_at=row["published_at"],
+                    confidence=row["confidence"],
+                    updated_at=row["updated_at"],
+                )
+            )
+        return result
+
 
 
 # ------------------------------------------------------------------

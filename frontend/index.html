@@ -366,6 +366,77 @@
     .badge.ok  { background: var(--accent-soft); color: #6ee7b7; }
     .badge.cap { background: linear-gradient(135deg, #fbbf24, #f59e0b); color: #1c1303; }
     .badge.sell-tag { background: #dc2626; color: #fff; }
+    .badge.pen { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+    .badge.intel-high { background: rgba(239, 68, 68, 0.22); color: #fca5a5; cursor: pointer; }
+    .badge.intel-medium { background: rgba(245, 158, 11, 0.22); color: #fcd34d; cursor: pointer; }
+    .badge.intel-low { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; cursor: pointer; }
+
+    .intel-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      margin-bottom: 10px;
+      border-radius: var(--radius-sm);
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .intel-bar button {
+      padding: 4px 10px;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .intel-detail-box {
+      margin-bottom: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      font-size: 12.5px;
+      line-height: 1.55;
+    }
+    .intel-detail-box.risk-high {
+      background: rgba(239, 68, 68, 0.1);
+      border-color: rgba(239, 68, 68, 0.42);
+    }
+    .intel-detail-box.risk-low {
+      background: rgba(16, 185, 129, 0.08);
+      border-color: rgba(16, 185, 129, 0.35);
+    }
+    .intel-detail-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+    }
+    .intel-detail-box a {
+      color: #7dd3fc;
+      text-decoration: none;
+    }
+    .intel-detail-box a:hover { text-decoration: underline; }
+    .p-intel-dot {
+      position: absolute;
+      top: 4px;
+      left: 4px;
+      width: 17px;
+      height: 17px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 800;
+      z-index: 3;
+      box-shadow: 0 1px 4px rgba(0,0,0,0.4);
+    }
+    .p-intel-dot.high { background: #ef4444; color: #fff; }
+    .p-intel-dot.medium { background: #f59e0b; color: #1c1303; }
+    .p-intel-dot.low { background: #10b981; color: #031910; }
+    .p-card.has-intel { cursor: pointer; }
 
     .fdr-pill {
       display: inline-block;
@@ -1045,6 +1116,11 @@
           </div>
         </div>
 
+        <div id="intelBar" class="intel-bar hidden">
+          <span id="intelBarText">📡 赛前情报：等待载入</span>
+          <button id="refreshIntelBtn" class="ghost" onclick="refreshIntel()">🔄 刷新情报</button>
+        </div>
+
         <div id="calDrawer" class="cal-drawer hidden">
           <div style="font-weight:650; font-size:13px; margin-bottom:8px;">手动校准（覆盖公开 API 估算偏差）</div>
           <div class="cal-row">
@@ -1060,7 +1136,7 @@
         </div>
 
         <div id="squadHeader" class="panel-header hidden" style="margin-bottom:10px;">
-          <span class="muted">15 人阵容（<span class="badge est">估</span> 可校准 · 红框建议转出 · 金框推荐队长）</span>
+          <span class="muted">15 人阵容（<span class="badge est">估</span> 可校准 · 红框建议转出 · 金框推荐队长 · 点击带标球员看情报）</span>
           <div class="seg-switch">
             <button id="viewPitchBtn" class="active" onclick="setSquadView('pitch')">⚽ 球场阵型</button>
             <button id="viewListBtn" onclick="setSquadView('list')">📋 列表明细</button>
@@ -1071,6 +1147,8 @@
           <span id="previewBannerText">🔍 当前为轻问答排阵预览（只读，未修改官网阵容）</span>
           <button class="ghost" onclick="clearLineupPreview()">恢复原阵</button>
         </div>
+
+        <div id="intelDetailBox" class="intel-detail-box hidden"></div>
 
         <div id="squadContainer" class="pitch-wrap">
           <div class="empty-state">
@@ -1168,6 +1246,9 @@
       previewLineup: null,
       qaPayloads: {},
       qaSeq: 0,
+      squadIntel: {},
+      intelMeta: null,
+      selectedIntelPid: null,
       isRunning: false,
     };
 
@@ -1274,7 +1355,7 @@
 
     function setRunning(flag) {
       state.isRunning = flag;
-      ['newChatBtn', 'sendBtn', 'loadBtn', 'landingLoadBtn', 'toggleCalBtn'].forEach(id => {
+      ['newChatBtn', 'sendBtn', 'loadBtn', 'landingLoadBtn', 'toggleCalBtn', 'refreshIntelBtn'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.disabled = flag;
       });
@@ -1339,9 +1420,14 @@
         state.highlightCaptainName = '';
         state.previewLineup = null;
         state.qaPayloads = {};
+        state.squadIntel = data.squad_intel || {};
+        state.intelMeta = data.intel_meta || null;
+        state.selectedIntelPid = null;
         document.getElementById('previewBanner').classList.add('hidden');
+        document.getElementById('intelDetailBox').classList.add('hidden');
 
         renderSnapshot(data.snapshot);
+        renderIntelBar();
         renderHistory(data.history || []);
 
         if (data.new_reviews && data.new_reviews.length > 0) {
@@ -1449,6 +1535,106 @@
       return `<span class="badge inj" title="${escapeHtml(p.news || '')}">伤停 ${p.chance_of_playing ?? 0}%</span>`;
     }
 
+    function formatRelativeTime(isoStr) {
+      if (!isoStr) return '';
+      const dt = new Date(isoStr);
+      if (isNaN(dt.getTime())) return '';
+      const diffMin = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 60000));
+      if (diffMin < 2) return '刚刚';
+      if (diffMin < 60) return `${diffMin} 分钟前`;
+      const diffHr = Math.floor(diffMin / 60);
+      if (diffHr < 48) return `${diffHr} 小时前`;
+      return `${Math.floor(diffHr / 24)} 天前`;
+    }
+
+    function renderIntelBar() {
+      const bar = document.getElementById('intelBar');
+      const txt = document.getElementById('intelBarText');
+      if (!bar || !txt || !state.snapshot) return;
+      bar.classList.remove('hidden');
+
+      const hitCount = Object.keys(state.squadIntel || {}).length;
+      const meta = state.intelMeta;
+      if (!meta) {
+        txt.textContent = '📡 赛前情报：尚未拉取外部新闻（当前仅依据官方数据）';
+        return;
+      }
+      if (meta.status === 'failed') {
+        txt.textContent = '📡 外部情报暂不可用，当前仅依据官方数据（点球/定位球/伤停）';
+        return;
+      }
+      const rel = formatRelativeTime(meta.fetched_at);
+      const hitText = hitCount > 0 ? ` · 队内命中 ${hitCount} 条提醒` : ' · 队内暂无新增风险';
+      const partialNote = meta.status === 'partial' ? '（部分信源已跳过）' : '';
+      txt.textContent = `📡 赛前情报：更新于 ${rel || '近期'}${hitText}${partialNote}`;
+    }
+
+    function closeIntelDetail() {
+      state.selectedIntelPid = null;
+      const box = document.getElementById('intelDetailBox');
+      if (box) box.classList.add('hidden');
+    }
+
+    function showIntelDetail(pid) {
+      const box = document.getElementById('intelDetailBox');
+      const item = state.squadIntel ? state.squadIntel[String(pid)] : null;
+      if (!box || !item) return;
+
+      if (state.selectedIntelPid === pid && !box.classList.contains('hidden')) {
+        closeIntelDetail();
+        return;
+      }
+      state.selectedIntelPid = pid;
+      const riskMap = { high: '高风险', medium: '中风险', low: '提示' };
+      const riskLabel = riskMap[item.risk_level] || item.risk_level;
+      const rel = formatRelativeTime(item.published_at);
+      const safeUrl = /^https?:\/\//i.test(item.article_url || '') ? item.article_url : '';
+
+      box.className = `intel-detail-box risk-${escapeHtml(item.risk_level || 'medium')}`;
+      box.innerHTML = `
+        <div class="intel-detail-head">
+          <div>
+            <strong>${escapeHtml(item.player_name)} (${escapeHtml(item.team)})</strong>
+            <span class="badge intel-${escapeHtml(item.risk_level || 'medium')}" style="margin-left:6px;">${escapeHtml(riskLabel)}</span>
+            <span class="muted" style="margin-left:6px;">来源：${escapeHtml(item.source_name)}${rel ? ' · ' + escapeHtml(rel) : ''}</span>
+          </div>
+          <button class="ghost" style="padding:2px 8px; font-size:12px;" onclick="closeIntelDetail()">关闭</button>
+        </div>
+        <div style="color:var(--text); margin-bottom:4px;">${escapeHtml(item.summary_zh)}</div>
+        <div class="muted" style="font-size:11.5px;">
+          原文证据：“${escapeHtml(item.evidence_snippet)}”
+          ${safeUrl ? ` · <a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">查看原文 ↗</a>` : ''}
+        </div>`;
+      box.classList.remove('hidden');
+    }
+
+    async function refreshIntel() {
+      if (!state.teamId || state.isRunning) return;
+      const btn = document.getElementById('refreshIntelBtn');
+      if (btn) { btn.disabled = true; btn.textContent = '正在刷新…'; }
+      try {
+        const resp = await fetch('/api/intel/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ team_id: state.teamId, demo: false }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showToast(data.detail || '刷新赛前情报失败，请稍后重试。', 'error');
+          return;
+        }
+        state.squadIntel = data.squad_intel || {};
+        state.intelMeta = data.meta || state.intelMeta;
+        renderIntelBar();
+        if (state.snapshot) renderSquad(state.snapshot);
+        showToast(data.message || '赛前情报已更新。', data.cooldown_hit ? 'info' : 'ok');
+      } catch (err) {
+        showToast('网络异常，无法刷新赛前情报。', 'error');
+      } finally {
+        if (btn) { btn.disabled = state.isRunning; btn.textContent = '🔄 刷新情报'; }
+      }
+    }
+
     function renderSquad(snap) {
       const container = document.getElementById('squadContainer');
       let effectivePlayers = snap.players;
@@ -1474,6 +1660,8 @@
       if (state.squadView === 'pitch') {
         const pitchCard = (p) => {
           const nextFix = (p.next_3_fdr && p.next_3_fdr[0]) ? p.next_3_fdr[0] : '-';
+          const intel = state.squadIntel ? state.squadIntel[String(p.id)] : null;
+          const isPen = Array.isArray(p.role_tags) && p.role_tags.includes('头号点球手');
           const isSell = state.highlightSellIds.has(p.id);
           const isRecCap =
             state.highlightCaptainName &&
@@ -1481,6 +1669,7 @@
           const cls = [
             'p-card',
             p.status !== 'a' ? 'injured' : '',
+            intel ? 'has-intel' : '',
             isSell ? 'hl-sell' : (isRecCap ? 'hl-cap' : ''),
           ].filter(Boolean).join(' ');
 
@@ -1492,12 +1681,25 @@
             ? '<div class="p-cap-dot" title="当前队长">C</div>'
             : (p.is_vice_captain ? '<div class="p-cap-dot vc" title="当前副队长">V</div>' : '');
 
+          const intelDot = intel
+            ? `<div class="p-intel-dot ${escapeHtml(intel.risk_level || 'medium')}" title="点击查看赛前情报：${escapeHtml(intel.summary_zh)}">${intel.risk_level === 'low' ? 'i' : '!'}</div>`
+            : '';
+
+          const tipParts = [
+            `${p.name} · 近况 ${p.form}`,
+            isPen ? '头号点球手' : '',
+            p.xgi_per_90 ? `xGI/90: ${p.xgi_per_90}` : '',
+            p.news || '',
+            intel ? `【赛前情报·${intel.source_name}】${intel.summary_zh}` : '',
+          ].filter(Boolean);
+
           return `
-            <div class="${cls}" title="${escapeHtml(p.news || `${p.name} · 近况 ${p.form}`)}">
+            <div class="${cls}" ${intel ? `onclick="showIntelDetail(${p.id})"` : ''} title="${escapeHtml(tipParts.join(' ｜ '))}">
               ${ribbon}
+              ${intelDot}
               ${capDot}
               <div class="p-jersey ${p.pos === 'GKP' ? 'gkp' : ''}">${escapeHtml(p.team)}</div>
-              <div class="p-name">${escapeHtml(p.name)}</div>
+              <div class="p-name">${escapeHtml(p.name)}${isPen ? ' <span style="color:#7dd3fc; font-size:10px;" title="头号点球手">点</span>' : ''}</div>
               <div class="p-meta">£${p.selling_price.toFixed(1)}m${p.price_is_estimated ? '<span style="color:#fbbf24;">*</span>' : ''} · 状态${p.form}</div>
               <div>${fdrPillHtml(nextFix)}</div>
             </div>`;
@@ -1514,13 +1716,15 @@
           <div class="bench-box">
             <div class="bench-label">
               <span>替补席（自动替补顺位 1 → 4）</span>
-              <span>* 标注为公开数据估算卖出价</span>
+              <span>* 估算卖出价 · 点 = 头号点球手</span>
             </div>
             <div class="pitch-row">${bench.map(pitchCard).join('')}</div>
           </div>`;
       } else {
         const gwHeader = extractGwRange(snap.players);
         const rows = sorted.map(p => {
+          const intel = state.squadIntel ? state.squadIntel[String(p.id)] : null;
+          const isPen = Array.isArray(p.role_tags) && p.role_tags.includes('头号点球手');
           const isSell = state.highlightSellIds.has(p.id);
           const isRecCap =
             state.highlightCaptainName &&
@@ -1533,6 +1737,8 @@
                 <span class="muted">${escapeHtml(p.team)}</span>
                 ${p.is_captain ? '<span class="badge ok">C</span>' : ''}
                 ${p.is_vice_captain ? '<span class="badge">VC</span>' : ''}
+                ${isPen ? '<span class="badge pen">点球手</span>' : ''}
+                ${intel ? `<span class="badge intel-${escapeHtml(intel.risk_level || 'medium')}" onclick="showIntelDetail(${p.id})" title="${escapeHtml(intel.summary_zh)}">⚠️ 情报</span>` : ''}
                 ${isSell ? '<span class="badge sell-tag">转出</span>' : ''}
                 ${isRecCap ? '<span class="badge cap">荐C</span>' : ''}
               </td>

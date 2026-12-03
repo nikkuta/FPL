@@ -20,11 +20,14 @@ from backend.agent import (
     AgentOutputPayload,
     IntentHint,
     LLMClient,
+    LLMClientError,
+    OpenAICompatibleClient,
     TraceStep,
     run_routed_agent,
 )
 from backend.fpl_client import FPLClientError, fetch_team_snapshot
-from backend.models import SnapshotBundle
+from backend.intel import IntelRefreshResult, get_or_refresh_gw_intel
+from backend.models import IntelItem, SnapshotBundle
 from backend.storage import (
     LiveFetcher,
     SQLiteStorage,
@@ -141,6 +144,14 @@ class ReviewRequest(BaseModel):
     bad_case_tag: str | None = None
 
 
+class IntelRefreshRequest(BaseModel):
+    team_id: int
+    demo: bool = False
+
+
+IntelRefresher = Callable[..., Awaitable[IntelRefreshResult]]
+
+
 def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -151,6 +162,8 @@ def create_app(
     snapshot_fetcher: SnapshotFetcher | None = None,
     llm_client_factory: LLMClientFactory | None = None,
     live_fetcher: LiveFetcher | None = None,
+    intel_refresher: IntelRefresher | None = None,
+    enable_auto_intel: bool | None = None,
     max_daily_runs: int | None = None,
     max_runs_per_ip_per_minute: int | None = None,
 ) -> FastAPI:
@@ -160,6 +173,13 @@ def create_app(
     fetch_snap = snapshot_fetcher or fetch_team_snapshot
     fetch_live = live_fetcher or fetch_gw_live_scores
     get_llm = llm_client_factory or (lambda: None)
+    run_intel = intel_refresher or get_or_refresh_gw_intel
+    if enable_auto_intel is not None:
+        auto_intel_on = enable_auto_intel
+    else:
+        auto_intel_on = os.getenv("ONE_MOVE_AUTO_INTEL", "1") != "0" and (
+            intel_refresher is not None or snapshot_fetcher is None
+        )
 
     daily_cap = (
         max_daily_runs
@@ -257,6 +277,23 @@ def create_app(
     async def api_history(team_id: int) -> dict[str, Any]:
         return {"history": _build_history_items(team_id, limit=10)}
 
+    def _resolve_intel_llm() -> LLMClient | None:
+        client = get_llm()
+        if client is not None:
+            return client
+        try:
+            return OpenAICompatibleClient()
+        except LLMClientError:
+            return None
+
+    def _squad_intel_map(bundle: SnapshotBundle, items: list[IntelItem]) -> dict[str, Any]:
+        squad_ids = {p.id for p in bundle.snapshot.players}
+        return {
+            str(item.player_id): item.model_dump()
+            for item in items
+            if item.player_id in squad_ids
+        }
+
     @app.post("/api/snapshot")
     async def api_snapshot(req: SnapshotRequest) -> dict[str, Any]:
         try:
@@ -279,11 +316,72 @@ def create_app(
             # Auto-review failure must not block the snapshot首屏
             new_reviews = []
 
+        # Lazy pre-match intel load (0ms when cache fresh; bounded timeout & graceful degradation)
+        intel_items = db.list_intel_items(calibrated_snap.gw)
+        intel_meta = db.get_intel_run(calibrated_snap.gw)
+        if auto_intel_on and not req.demo:
+            try:
+                intel_res = await asyncio.wait_for(
+                    run_intel(
+                        gw=calibrated_snap.gw,
+                        universe=calibrated_bundle.universe,
+                        storage=db,
+                        llm_client=_resolve_intel_llm(),
+                        force_refresh=False,
+                    ),
+                    timeout=10.0,
+                )
+                intel_items = intel_res.items
+                intel_meta = intel_res.meta
+            except Exception:
+                # External intel failure must never block /api/snapshot
+                intel_items = db.list_intel_items(calibrated_snap.gw)
+                intel_meta = db.get_intel_run(calibrated_snap.gw)
+
         return {
             "snapshot": calibrated_snap.model_dump(),
             "new_reviews": [rv.model_dump() for rv in new_reviews],
             "history": _build_history_items(calibrated_snap.team_id, limit=10),
             "latest_gw_run": _get_latest_gw_run(calibrated_snap.team_id, calibrated_snap.gw),
+            "squad_intel": _squad_intel_map(calibrated_bundle, intel_items),
+            "intel_meta": intel_meta.model_dump() if intel_meta else None,
+        }
+
+    @app.post("/api/intel/refresh")
+    async def api_intel_refresh(req: IntelRefreshRequest) -> dict[str, Any]:
+        bundle = _get_cached_bundle(req.team_id)
+        if bundle is None:
+            try:
+                bundle = await fetch_snap(req.team_id, demo=req.demo)
+            except FPLClientError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+            cal = db.get_calibration(req.team_id)
+            bundle = SnapshotBundle(
+                snapshot=apply_calibration(bundle.snapshot, cal),
+                universe=bundle.universe,
+            )
+            _set_cached_bundle(req.team_id, bundle)
+
+        intel_res = await run_intel(
+            gw=bundle.snapshot.gw,
+            universe=bundle.universe,
+            storage=db,
+            llm_client=_resolve_intel_llm(),
+            force_refresh=True,
+        )
+        squad_intel = _squad_intel_map(bundle, intel_res.items)
+        if intel_res.cooldown_hit:
+            message = "刚刷新过赛前情报，请 5 分钟后再试。"
+        elif intel_res.meta and intel_res.meta.status == "failed":
+            message = "外部情报源暂不可用，当前仅依据官方数据。"
+        else:
+            message = f"已更新 GW{bundle.snapshot.gw} 赛前情报（队内命中 {len(squad_intel)} 条提醒）。"
+
+        return {
+            "meta": intel_res.meta.model_dump() if intel_res.meta else None,
+            "squad_intel": squad_intel,
+            "cooldown_hit": intel_res.cooldown_hit,
+            "message": message,
         }
 
     @app.post("/api/calibrate")
@@ -345,6 +443,8 @@ def create_app(
             active_team_locks.discard(req.team_id)
             raise
 
+        cached_intel_items = db.list_intel_items(bundle.snapshot.gw)
+
         async def event_stream() -> AsyncIterator[str]:
             queue: asyncio.Queue[TraceStep | None] = asyncio.Queue()
 
@@ -360,6 +460,7 @@ def create_app(
                         pasted_news=req.pasted_news,
                         intent_hint=req.intent_hint,
                         previous_recommendation=prev_rec,
+                        intel_items=cached_intel_items,
                         on_event=on_event,
                     )
                 finally:

@@ -20,6 +20,7 @@ from backend.models import (
     SnapshotBundle,
     TeamSnapshot,
     UniversePlayer,
+    build_role_tags,
 )
 
 FPL_BASE_URL = "https://fantasy.premierleague.com/api"
@@ -220,6 +221,32 @@ def _build_team_fdr_map(
     return result
 
 
+def _parse_optional_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_optional_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def build_snapshot_bundle(
     bootstrap: dict[str, Any],
     fixtures_raw: list[dict[str, Any]],
@@ -244,6 +271,13 @@ def build_snapshot_bundle(
 
     picks_gw = int(current_event_obj["id"])
     target_gw = int(next_event_obj["id"]) if next_event_obj else min(38, picks_gw + 1)
+
+    target_event_obj = next_event_obj or next(
+        (e for e in events if _parse_optional_int(e.get("id")) == target_gw),
+        None,
+    )
+    raw_deadline = target_event_obj.get("deadline_time") if target_event_obj else None
+    deadline_time = str(raw_deadline).strip() if raw_deadline else None
 
     teams_map: dict[int, str] = {int(t["id"]): str(t["short_name"]) for t in teams_raw}
     fixtures: list[FixtureInfo] = []
@@ -279,6 +313,19 @@ def build_snapshot_bundle(
             second = str(el.get("second_name", "")).strip()
             full_name = f"{first} {second}".strip() or str(el["web_name"])
 
+            penalties_order = _parse_optional_int(el.get("penalties_order"))
+            corners_order = _parse_optional_int(el.get("corners_and_indirect_freekicks_order"))
+            direct_freekicks_order = _parse_optional_int(el.get("direct_freekicks_order"))
+            xgi_per_90 = round(_parse_optional_float(el.get("expected_goal_involvements_per_90")), 2)
+            starts_per_90 = round(_parse_optional_float(el.get("starts_per_90")), 2)
+            raw_news_added = el.get("news_added")
+            news_added = str(raw_news_added).strip() if raw_news_added else None
+            role_tags = build_role_tags(
+                penalties_order=penalties_order,
+                corners_order=corners_order,
+                direct_freekicks_order=direct_freekicks_order,
+            )
+
             universe_players[pid] = UniversePlayer(
                 id=pid,
                 name=str(el["web_name"]),
@@ -290,12 +337,19 @@ def build_snapshot_bundle(
                 status=str(el.get("status", "a")),
                 chance_of_playing=el.get("chance_of_playing_next_round"),
                 news=str(el.get("news") or ""),
+                news_added=news_added,
                 form=float(el.get("form") or 0.0),
                 ppg=float(el.get("points_per_game") or 0.0),
                 total_points=int(el.get("total_points") or 0),
                 minutes=int(el.get("minutes") or 0),
                 selected_by_percent=float(el.get("selected_by_percent") or 0.0),
                 defensive_contribution=int(el.get("defensive_contribution") or 0),
+                penalties_order=penalties_order,
+                corners_order=corners_order,
+                direct_freekicks_order=direct_freekicks_order,
+                xgi_per_90=xgi_per_90,
+                starts_per_90=starts_per_90,
+                role_tags=role_tags,
                 next_5_fdr=team_fdr_5.get(tid, []),
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -352,8 +406,15 @@ def build_snapshot_bundle(
                 status=u_player.status,
                 chance_of_playing=u_player.chance_of_playing,
                 news=u_player.news,
+                news_added=u_player.news_added,
                 form=u_player.form,
                 ppg=u_player.ppg,
+                penalties_order=u_player.penalties_order,
+                corners_order=u_player.corners_order,
+                direct_freekicks_order=u_player.direct_freekicks_order,
+                xgi_per_90=u_player.xgi_per_90,
+                starts_per_90=u_player.starts_per_90,
+                role_tags=list(u_player.role_tags),
                 next_3_fdr=u_player.next_5_fdr[:3],
                 is_starter=is_starter,
                 bench_order=bench_order,
@@ -369,6 +430,7 @@ def build_snapshot_bundle(
             gw=target_gw,
             picks_gw=picks_gw,
             started_event=started_event,
+            deadline_time=deadline_time,
             bank=round(bank_tenths / 10.0, 1),
             free_transfers=ft,
             ft_is_calibrated=False,
@@ -381,6 +443,7 @@ def build_snapshot_bundle(
     universe = FPLUniverse(
         current_gw=picks_gw,
         next_gw=target_gw,
+        deadline_time=deadline_time,
         teams=teams_map,
         players=universe_players,
         fixtures=fixtures,

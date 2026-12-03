@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable, Literal, Protocol
 from openai import APITimeoutError, AsyncOpenAI, AuthenticationError, OpenAIError, RateLimitError
 from pydantic import BaseModel, Field, ValidationError
 
-from backend.models import SnapshotBundle
+from backend.models import IntelItem, SnapshotBundle
 from backend.tools import FPLToolbox, OPENAI_TOOLS_SCHEMA
 
 MAX_AGENT_STEPS = 8
@@ -19,13 +19,14 @@ MAX_GUARDRAIL_RETRIES = 2
 
 SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前决策大脑。你的职责是基于球队当前档案、确定性工具结果与用户约束，给出**逻辑自洽、100% 规则合法**的本周最优行动建议。
 
-必须严格遵守以下 6 条铁律：
+必须严格遵守以下铁律：
 1. **开局先体检**：推理开始时先调用 `evaluate_hold_baseline` 了解当前阵容痛点、“原封不动”与“不买人仅调阵”的基准分，以及 FT 出手门槛。
 2. **“不动”是一等公民**：参考 `2.0 分` FT 出手门槛（当 `FT=5` 已满上限时门槛为 `0`）。如果转会纯净净收益不明显且无紧急伤停，应坦诚推荐 `hold`（完全不动）或 `lineup_only`（不买人仅调首发/队长），绝不为了显得有用而强行折腾。
-3. **严禁心算与重复加分**：所有身价、预算、扣分、赛程必须以工具返回为准；官方 `form` 与 `ppg` **已包含历史 DefCon(+2) 防守贡献分**，`defensive_contribution` 仅用于评估未来保底倾向，切勿在参考分之上重复加分。
+3. **严禁心算与重复加分**：所有身价、预算、扣分、赛程必须以工具返回为准；官方 `form` 与 `ppg` **已包含历史 DefCon(+2) 防守贡献分**，`defensive_contribution` 仅用于评估未来保底倾向，切勿在参考分之上重复加分。同时，比较相近预期分的队长或转会人选时，应综合参考工具返回的 `role_tags`（如头号点球手/主罚角球）与 `xgi_per_90`（每 90 分钟进攻期望上限），切勿只机械比较单一预期分。
 4. **必须过硬规则校验**：任何你准备推荐为主推的方案（含 `hold` / `lineup_only` / `transfer_1` / `transfer_2`），**必须**在本次对话中实际调用过 `simulate_and_validate_move` 且返回 `valid=true`。若工具报错（如超预算、同队超 3 人），请读取报错原因调整方案并重试。
-5. **新闻与 What-if 约束处理**：
-   - 若用户粘贴新闻指出某球员受伤/轮休，在调用 `suggest_best_lineup` 与 `simulate_and_validate_move` 时均须将其加入 `exclude_player_ids` 重排首发与队长；
+5. **新闻、赛前情报与 What-if 约束处理**：
+   - 若用户粘贴新闻，或系统注入的赛前情报（`intel_alert`）标明某球员存在 `high` 风险隐性伤停/轮休，在调用 `suggest_best_lineup` 与 `simulate_and_validate_move` 时均须将其加入 `exclude_player_ids` 试算缺阵对比；若为 `medium` 风险，选队长趋于稳健并在理由中提醒替补顺位兜底；
+   - **强制透明归因**：凡是因外部赛前情报调整排阵、队长或转会建议，必须在 `diagnosis` 或 `reason_summary` 中明确点名信源与摘要（如“据 Sky Sports 报道……”）；若用户在追问中明确否定某条传闻（如“他已合练，忽略那条伤病新闻”），须遵从用户约束，忽略该警报按原底分重算；
    - 若用户约束互相冲突导致多次尝试均无合法解，严禁拼凑非法方案，必须返回 `status="conflict"`，说明冲突原因并给出 1~2 条放宽建议。
 6. **高效收敛（防超步数）**：每次推演最多试算 2～3 个候选方案，拿到 `simulate_and_validate_move`（`valid=true`）结果后立即停止调工具并交卷，不要反复对比超过 8 步。
 7. **面向玩家说人话（零代码黑话 & 统一英文简称 & 精炼输出）**：`headline`、`reason_summary`、`diagnosis`、`alternatives` 均直接展示给真实 FPL 玩家，必须用自然、简洁、有足球味的中文表达，**严禁出现 `valid=true`、`transfer_1`、`lineup_only`、`hold`、`到此停止`、工具函数名或 JSON 字段名等内部开发术语**；**所有球员名必须统一使用工具/快照中的官方英文简称（如 `Haaland`、`Wirtz`、`Tavernier`、`Le Fée`），严禁自行音译成中文或中英混用**。`reason_summary` 控制在 2～3 句精炼结论，`diagnosis` 控制在 2～3 条核心要点，**严禁逐个念出 15 人完整名单**。
@@ -228,18 +229,45 @@ class OpenAICompatibleClient:
 # ---------------------------------------------------------------------------
 
 
+def _format_squad_intel_section(
+    bundle: SnapshotBundle,
+    intel_items: list[IntelItem] | None,
+) -> str:
+    """Format a compact squad-only pre-match intel block (never dumps league-wide news)."""
+    if not intel_items:
+        return ""
+    squad_ids = {p.id for p in bundle.snapshot.players}
+    matched = [item for item in intel_items if item.player_id in squad_ids]
+    if not matched:
+        return ""
+
+    risk_map = {"high": "高风险", "medium": "中风险", "low": "低风险/提示"}
+    lines = ["本轮赛前外部情报提醒（仅列出命中当前 15 人名单的球员，引用时请注明信源）："]
+    for item in matched:
+        rlabel = risk_map.get(item.risk_level, item.risk_level)
+        lines.append(
+            f"- {item.player_name} ({item.team}, id={item.player_id}) [{rlabel} · {item.signal_type}]："
+            f"{item.summary_zh}（来源：{item.source_name}，发布时间：{item.published_at}）"
+        )
+    return "\n".join(lines)
+
+
 def build_user_prompt(
     bundle: SnapshotBundle,
     *,
     user_constraints: str = "",
     pasted_news: str = "",
     previous_recommendation: AgentOutputPayload | None = None,
+    intel_items: list[IntelItem] | None = None,
 ) -> str:
     snap = bundle.snapshot
     sections = [
         f"请为以下 FPL 球队进行第 {snap.gw} 轮（GW{snap.gw}）赛前决策：",
         f"当前球队档案（TeamSnapshot）：\n{snap.model_dump_json(indent=2)}",
     ]
+    intel_block = _format_squad_intel_section(bundle, intel_items)
+    if intel_block:
+        sections.append(intel_block)
     if pasted_news.strip():
         sections.append(f"用户粘贴的赛前突发新闻：\n{pasted_news.strip()}")
     if user_constraints.strip():
@@ -391,6 +419,7 @@ async def run_decision_agent(
     user_constraints: str = "",
     pasted_news: str = "",
     previous_recommendation: AgentOutputPayload | None = None,
+    intel_items: list[IntelItem] | None = None,
     on_event: EventCallback | None = None,
 ) -> AgentRunResult:
     """Run the bounded native Tool-Calling loop with deterministic guardrails."""
@@ -404,7 +433,8 @@ async def run_decision_agent(
         await _emit(on_event, err_step)
         return AgentRunResult(status="error", reasoning_trace=trace, error_message=exc.message)
 
-    toolbox = FPLToolbox(bundle)
+    intel_by_id = {item.player_id: item for item in (intel_items or [])}
+    toolbox = FPLToolbox(bundle, intel_by_player_id=intel_by_id)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM_PROMPT},
         {
@@ -414,6 +444,7 @@ async def run_decision_agent(
                 user_constraints=user_constraints,
                 pasted_news=pasted_news,
                 previous_recommendation=previous_recommendation,
+                intel_items=intel_items,
             ),
         },
     ]
@@ -604,14 +635,17 @@ ROUTER_SYSTEM_PROMPT = """你是 FPL 决策台的意图分类器。请根据用�
 3. "decision"：涉及买人、卖人、换人、转会预算、-4 扣分、伤停替换应对、评估本周“不动还是转会”值不值，或边界模糊的足球问题（宁可保守选 decision）。"""
 
 FAST_QA_SYSTEM_PROMPT = """你是 **One Move** 的 FPL 轻量问答助手（只读模式）。
-严格遵守以下 5 条规则：
+严格遵守以下 6 条规则：
 1. **只读边界**：你只能基于当前 15 人与球员查询工具回答问题，**严禁推荐任何买人/卖人/转会操作**。若用户表达想买卖换人，请简短提示他直接发起全队体检或转会推演。
 2. **按需调工具（最多 3 步）**：
    - 问队长对比或排首发/替补顺位：优先调用 `suggest_best_lineup`，必要时再调 `get_player_detail`；
    - 查具体球员近况/赛程：调用 `get_player_detail`。
-3. **统一英文简称**：所有球员名必须使用工具返回的官方英文简称（如 `Haaland`、`Wirtz`、`Palmer`），严禁自行音译成中文。
-4. **精炼输出**：`answer` 控制在 2～3 句直给核心结论，**严禁逐个念出 15 人完整名单**。
-5. **输出纯 JSON**（不要输出 JSON 之外的多余文字）：
+3. **角色上限与赛前情报**：
+   - 对比队长或球员时，综合参考 `role_tags`（头号点球手/主罚角球）与 `xgi_per_90`（进攻期望上限）；
+   - 若球员附带 `intel_alert` 外部伤停/轮休情报，高风险应传入 `exclude_player_ids` 试算对比，中风险在选队长上趋于稳健，且**必须在回答中点名信源**；若用户反驳某条传闻，则忽略该警报按原底分回答。
+4. **统一英文简称**：所有球员名必须使用工具返回的官方英文简称（如 `Haaland`、`Wirtz`、`Palmer`），严禁自行音译成中文。
+5. **精炼输出**：`answer` 控制在 2～3 句直给核心结论，**严禁逐个念出 15 人完整名单**。
+6. **输出纯 JSON**（不要输出 JSON 之外的多余文字）：
 {
   "qa_type": "captain" | "lineup" | "player_info",
   "answer": "2~3句核心结论（自然中文，统一英文球员简称）",
@@ -665,6 +699,7 @@ async def run_fast_qa(
     *,
     llm_client: LLMClient | None = None,
     user_query: str,
+    intel_items: list[IntelItem] | None = None,
     on_event: EventCallback | None = None,
 ) -> AgentRunResult:
     """Bounded read-only Fast QA path (max 3 steps, no transfer tools, no DB write)."""
@@ -677,18 +712,20 @@ async def run_fast_qa(
         await _emit(on_event, err_step)
         return AgentRunResult(status="error", mode="fast_qa", reasoning_trace=trace, error_message=exc.message)
 
-    toolbox = FPLToolbox(bundle)
+    intel_by_id = {item.player_id: item for item in (intel_items or [])}
+    toolbox = FPLToolbox(bundle, intel_by_player_id=intel_by_id)
     snap = bundle.snapshot
+    intel_block = _format_squad_intel_section(bundle, intel_items)
+    user_parts = [
+        f"当前球队第 {snap.gw} 轮（GW{snap.gw}）15 人名单快照：\n{snap.model_dump_json(indent=2)}",
+    ]
+    if intel_block:
+        user_parts.append(intel_block)
+    user_parts.append(f"用户问题：{user_query.strip()}")
+
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": FAST_QA_SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": (
-                f"当前球队第 {snap.gw} 轮（GW{snap.gw}）15 人名单快照：\n"
-                f"{snap.model_dump_json(indent=2)}\n\n"
-                f"用户问题：{user_query.strip()}"
-            ),
-        },
+        {"role": "user", "content": "\n\n".join(user_parts)},
     ]
 
     latest_lineup: dict[str, Any] | None = None
@@ -832,9 +869,10 @@ async def run_routed_agent(
     pasted_news: str = "",
     intent_hint: IntentHint = "auto",
     previous_recommendation: AgentOutputPayload | None = None,
+    intel_items: list[IntelItem] | None = None,
     on_event: EventCallback | None = None,
 ) -> AgentRunResult:
-    """V1.5 unified entrypoint: 3-way hybrid router -> OOS / Fast QA / Decision."""
+    """V1.5/V2.0 unified entrypoint: 3-way hybrid router -> OOS / Fast QA / Decision."""
     if pasted_news.strip():
         mode: IntentMode = "decision"
         is_greeting = False
@@ -875,6 +913,7 @@ async def run_routed_agent(
             bundle,
             llm_client=llm_client,
             user_query=user_constraints,
+            intel_items=intel_items,
             on_event=on_event,
         )
 
@@ -884,6 +923,7 @@ async def run_routed_agent(
         user_constraints=user_constraints,
         pasted_news=pasted_news,
         previous_recommendation=previous_recommendation,
+        intel_items=intel_items,
         on_event=on_event,
     )
     res.mode = "decision"

@@ -6,7 +6,7 @@ import itertools
 from collections import Counter
 from typing import Any, Literal
 
-from backend.models import Position, SnapshotBundle, UniversePlayer
+from backend.models import IntelItem, Position, SnapshotBundle, UniversePlayer
 
 FDR_MULTIPLIER: dict[int, float] = {
     1: 1.15,
@@ -84,11 +84,16 @@ def compute_expected_pts(
 class FPLToolbox:
     """Deterministic toolbox exposed to the Agent and unit tests."""
 
-    def __init__(self, bundle: SnapshotBundle) -> None:
+    def __init__(
+        self,
+        bundle: SnapshotBundle,
+        intel_by_player_id: dict[int, IntelItem] | None = None,
+    ) -> None:
         self.bundle = bundle
         self.snapshot = bundle.snapshot
         self.universe = bundle.universe
         self._squad_by_id = {p.id: p for p in self.snapshot.players}
+        self._intel_by_id: dict[int, IntelItem] = dict(intel_by_player_id or {})
         self._xpts_cache: dict[int, float] = {
             pid: compute_expected_pts(p, bundle) for pid, p in self.universe.players.items()
         }
@@ -97,6 +102,19 @@ class FPLToolbox:
         if excluded:
             return 0.0
         return self._xpts_cache.get(player_id, 0.0)
+
+    def _intel_alert_dict(self, player_id: int) -> dict[str, Any] | None:
+        item = self._intel_by_id.get(player_id)
+        if item is None:
+            return None
+        return {
+            "signal_type": item.signal_type,
+            "risk_level": item.risk_level,
+            "summary_zh": item.summary_zh,
+            "source_name": item.source_name,
+            "published_at": item.published_at,
+            "article_url": item.article_url,
+        }
 
     # ------------------------------------------------------------------
     # Tool 1: search_transfer_candidates
@@ -144,6 +162,9 @@ class FPLToolbox:
                     "chance_of_playing": p.chance_of_playing,
                     "form": p.form,
                     "ppg": p.ppg,
+                    "role_tags": list(p.role_tags),
+                    "xgi_per_90": p.xgi_per_90,
+                    "intel_alert": self._intel_alert_dict(p.id),
                     "next_3_fdr": p.next_5_fdr[:3],
                     "expected_pts": xpts,
                 }
@@ -224,12 +245,20 @@ class FPLToolbox:
                 "status": p.status,
                 "chance_of_playing": p.chance_of_playing,
                 "news": p.news,
+                "news_added": p.news_added,
                 "form": p.form,
                 "ppg": p.ppg,
                 "total_points": p.total_points,
                 "minutes": p.minutes,
                 "selected_by_percent": p.selected_by_percent,
                 "defensive_contribution": p.defensive_contribution,
+                "penalties_order": p.penalties_order,
+                "corners_order": p.corners_order,
+                "direct_freekicks_order": p.direct_freekicks_order,
+                "role_tags": list(p.role_tags),
+                "xgi_per_90": p.xgi_per_90,
+                "starts_per_90": p.starts_per_90,
+                "intel_alert": self._intel_alert_dict(p.id),
                 "next_5_fdr": p.next_5_fdr,
                 "expected_pts": self.expected_pts(p.id),
                 "note": "官方 form 与 ppg 已包含历史 DefCon(+2) 得分，defensive_contribution 仅作未来保底能力参考，切勿重复加分。",
@@ -307,18 +336,46 @@ class FPLToolbox:
                 f"{sum(1 for p in starters if p.pos == 'FWD')}"
             ),
             "expected_pts_with_captain": total_with_captain,
-            "captain": {"id": captain.id, "name": captain.name, "expected_pts": pts_map[captain.id]},
+            "captain": {
+                "id": captain.id,
+                "name": captain.name,
+                "expected_pts": pts_map[captain.id],
+                "role_tags": list(captain.role_tags),
+                "xgi_per_90": captain.xgi_per_90,
+                "intel_alert": self._intel_alert_dict(captain.id),
+            },
             "vice_captain": {
                 "id": vice_captain.id,
                 "name": vice_captain.name,
                 "expected_pts": pts_map[vice_captain.id],
+                "role_tags": list(vice_captain.role_tags),
+                "xgi_per_90": vice_captain.xgi_per_90,
+                "intel_alert": self._intel_alert_dict(vice_captain.id),
             },
             "starters": [
-                {"id": p.id, "name": p.name, "pos": p.pos, "team": p.team, "expected_pts": pts_map[p.id]}
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "pos": p.pos,
+                    "team": p.team,
+                    "expected_pts": pts_map[p.id],
+                    "role_tags": list(p.role_tags),
+                    "xgi_per_90": p.xgi_per_90,
+                    "intel_alert": self._intel_alert_dict(p.id),
+                }
                 for p in starters
             ],
             "bench": [
-                {"id": p.id, "name": p.name, "pos": p.pos, "team": p.team, "expected_pts": pts_map[p.id]}
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "pos": p.pos,
+                    "team": p.team,
+                    "expected_pts": pts_map[p.id],
+                    "role_tags": list(p.role_tags),
+                    "xgi_per_90": p.xgi_per_90,
+                    "intel_alert": self._intel_alert_dict(p.id),
+                }
                 for p in bench
             ],
         }
@@ -344,12 +401,18 @@ class FPLToolbox:
 
         pain_points: list[str] = []
         for p in self.snapshot.players:
+            role = "首发" if p.is_starter else "替补"
             if p.status in ("i", "s", "u", "n"):
-                role = "首发" if p.is_starter else "替补"
                 pain_points.append(f"{role}球员 {p.name}({p.team}) 状态异常({p.status})：{p.news or '不可用'}")
             elif p.status == "d":
                 pain_points.append(
-                    f"{'首发' if p.is_starter else '替补'}球员 {p.name}({p.team}) 出场存疑({p.chance_of_playing}%)"
+                    f"{role}球员 {p.name}({p.team}) 出场存疑({p.chance_of_playing}%)"
+                )
+            alert = self._intel_by_id.get(p.id)
+            if alert is not None and alert.risk_level in ("high", "medium"):
+                risk_label = "高风险" if alert.risk_level == "high" else "中风险"
+                pain_points.append(
+                    f"【赛前情报·{risk_label}】{role}球员 {p.name}({p.team})：{alert.summary_zh}（来源：{alert.source_name}）"
                 )
         if lineup_gain >= 0.5:
             pain_points.append(

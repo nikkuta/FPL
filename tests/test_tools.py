@@ -160,3 +160,51 @@ def test_search_candidates_low_budget_and_schema_present() -> None:
     assert res["ok"] is False
     assert "无可用健康候选人" in res["error"]
     assert len(OPENAI_TOOLS_SCHEMA) == 5
+
+
+def test_role_tags_and_xgi_exposed_without_altering_expected_pts() -> None:
+    bundle_plain = load_demo_snapshot()
+    tb_plain = FPLToolbox(bundle_plain)
+    palmer_pts_before = tb_plain.expected_pts(16)
+    saka_pts_before = tb_plain.expected_pts(8)
+
+    bundle_enriched = load_demo_snapshot()
+    palmer = bundle_enriched.universe.players[16]
+    palmer.penalties_order = 1
+    palmer.corners_order = 1
+    palmer.xgi_per_90 = 0.92
+    palmer.starts_per_90 = 1.0
+    palmer.role_tags = ["头号点球手", "主罚角球"]
+
+    saka = bundle_enriched.universe.players[8]
+    saka.penalties_order = 1
+    saka.xgi_per_90 = 0.85
+    saka.role_tags = ["头号点球手"]
+
+    tb_enriched = FPLToolbox(bundle_enriched)
+
+    # Core guardrail: compute_expected_pts must remain 100% invariant
+    assert tb_enriched.expected_pts(16) == palmer_pts_before
+    assert tb_enriched.expected_pts(8) == saka_pts_before
+
+    # Exposed in search_transfer_candidates
+    cand_res = tb_enriched.search_transfer_candidates(position="MID", max_price=12.0)
+    palmer_cand = next(c for c in cand_res["candidates"] if c["id"] == 16)
+    assert palmer_cand["role_tags"] == ["头号点球手", "主罚角球"]
+    assert palmer_cand["xgi_per_90"] == 0.92
+
+    # Exposed in get_player_detail
+    detail_res = tb_enriched.get_player_detail(player_id=16)
+    assert detail_res["ok"] is True
+    assert detail_res["player"]["penalties_order"] == 1
+    assert detail_res["player"]["role_tags"] == ["头号点球手", "主罚角球"]
+    assert detail_res["player"]["xgi_per_90"] == 0.92
+    assert detail_res["player"]["starts_per_90"] == 1.0
+
+    # Exposed in suggest_best_lineup
+    squad_ids = [p.id for p in bundle_enriched.snapshot.players]
+    lineup_res = tb_enriched.suggest_best_lineup(squad_ids)
+    saka_starter = next(p for p in lineup_res["starters"] if p["id"] == 8)
+    assert saka_starter["role_tags"] == ["头号点球手"]
+    assert saka_starter["xgi_per_90"] == 0.85
+
