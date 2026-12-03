@@ -30,49 +30,48 @@ V1.0 ~ V1.5 的决策闭环依赖官方 API 的基础字段（`status` / `form` 
 
 ---
 
-## 2. 总体架构与确定性 / 模型边界
+## 2. 总体架构与确定性 / 模型边界（人话版总览）
+
+> **一句话看懂整个流程**：把我们前面讨论的所有规则汇总起来，其实就分 **两条互不干扰的线**——**公式的归公式（绝不改老打分），情报的归情报（贴在球员卡片旁边当参考）**，最后一起交给决策 Agent 像人类玩家一样综合拍板。
+
+- **① 官方角色线（纯代码，零大模型）**：从 FPL 官方接口多读出「是否点球手、是否主罚角球/任意球、每 90 分钟进攻期望 `xGI`」，**不改写之前的 `expected_pts` 打分公式**，只是把它们作为“简历备注”贴在球员数据旁边。
+- **② 外部新闻线（懒加载缓存 + 仅过期时调 1 次大模型）**：
+  1. 你打开页面时，程序先查本地数据库有没有**未过保质期**的情报（平时 6 小时、临近截止 2 小时）；有就直接秒读。
+  2. 过期了（或你点手动刷新），程序才去拉 2~3 个免费新闻源，用笨代码先筛出**近 72 小时 + 英超 20 队 + 伤停/轮换词**的 15~30 条短消息。
+  3. 把这 15~30 条短消息一次性交给大模型，让它整理成标准情报卡片（谁、什么风险、一句话摘要、原文证据）。
+  4. 程序再拿官方 600 人名单逐条核对（对不上真球员或没原文证据直接丢弃，防大模型瞎编），然后**增量合并**存进本地数据库（不删几小时前的有效旧闻）。
+- **③ 最后汇合（只读消费）**：前端球场和决策 Agent 同时看到 **「老预期分（原封不动）+ 点球/上限备注 + 赛前伤停情报」**，由 Agent 自主权衡并在理由里点名信源。
 
 ```mermaid
-flowchart TD
-    subgraph DET1["1. 确定性数据与缓存层（零 LLM，100% 可复现）"]
-        API["FPL bootstrap-static\n(penalties_order / set_piece / xGI_per_90 / deadline_time)"]
-        Check{"查 SQLite gw_intel_runs\n是否命中且未过刷新 TTL?"}
-        Fetch["异步拉取 2~3 个公开 RSS/JSON 源\n(单源超时/异常自动跳过)"]
-        Filter["确定性粗筛\n近 72h 时间窗 + 伤停/轮换关键词 + 官方20队名"]
-        Align["确定性实体对齐与校验\n映射 FPLUniverse player_id + 校验球队一致\n(对不上直接丢弃防幻觉)"]
-        DB[("SQLite 增量合并缓存\ngw_intel_items + gw_intel_runs")]
+flowchart LR
+    subgraph L1["线路①：官方数据（纯代码，零 LLM）"]
+        A1["FPL 官方接口\n老数据 + 点球/定位球/xGI"]
     end
 
-    subgraph LLM1["2. 大模型情报提炼层（仅缓存过期/手动刷新时触发 1 次）"]
-        Extract["单次结构化提炼 (temperature=0)\n严格 JSON Schema 输出 IntelItem 列表\n禁止编造原文未提及的伤停"]
+    subgraph L2["线路②：外部新闻（按需懒加载）"]
+        B1{"本地缓存\n未过保质期?"}
+        B2["拉公开新闻源\n筛近72h + 20队 + 伤停词"]
+        B3["大模型 1 次整理\n提炼风险与原文证据"]
+        B4["程序核对真球员ID\n合并存入 SQLite"]
+        B1 -->|"过期/手动刷新"| B2 --> B3 --> B4
     end
 
-    subgraph AGENT["3. 决策 Agent 与前端工作台（只读消费）"]
-        Tools["FPLToolbox\nexpected_pts 公式原封不动\n附加 role_tags + intel_alert"]
-        Brain["One Move Agent\n自主权衡高风险情报 (如传 exclude_player_ids)\n理由中必须点名信源与摘要"]
-        UI["前端工作台\n球员行显示情报徽章(悬停看来源) + 手动刷新按钮"]
-    end
+    C["工具箱 FPLToolbox\n老预期分完全不变\n额外附带: 角色标签 + 情报警报"]
+    D["决策 Agent & 前端页面\n综合拍板 · 理由点名信源\n左侧球员挂情报徽章"]
 
-    API --> Tools
-    API --> Check
-    Check -->|"命中未过期 (0ms)"| DB
-    Check -->|"未命中 / 已过刷新 TTL / 手动刷新"| Fetch
-    Fetch --> Filter
-    Filter -->|"15~30 条高相关短摘要"| Extract
-    Extract --> Align
-    Align -->|"Upsert 按发布时间保留最新"| DB
-    DB --> Tools
-    DB --> UI
-    Tools --> Brain
-    Brain --> UI
+    A1 --> C
+    B1 -->|"命中直接读"| C
+    B4 --> C
+    C --> D
 ```
 
-### 核心边界铁律
-| 层级 | 职责 | 严禁事项 |
+### 核心边界铁律（谁干什么、谁不能越界）
+
+| 角色 | 负责干什么（说人话） | 绝对不能越界干什么 |
 | :--- | :--- | :--- |
-| **确定性层** | 官方字段解析、TTL 判定、RSS 拉取与熔断、72h+关键词粗筛、`player_id` 精确对齐、SQLite 增量持久化、`expected_pts` 客观基准分与 FPL 硬规则校验 | 不做语义理解；不因外网超时阻断主决策流程 |
-| **LLM 情报提炼层** | 从粗筛后的 15~30 条新闻标题/摘要中提取结构化伤停/轮休/复出/角色变化信号与原句摘录 | 禁止编造原文未提及的伤病；禁止修改球员身价或官方 `status`；禁止直接输出打分扣减系数 |
-| **决策 Agent 层** | 结合 `expected_pts`、`role_tags`、`intel_alert` 自主权衡队长/首发/转会，对 `high` 风险主动使用 `exclude_player_ids` 试算对比 | 严禁隐瞒情报来源；用户追问否定某条传闻时必须尊重用户约束重算 |
+| **确定性代码（干脏活累活 + 守底线）** | 1. 算老预期分、预算、同队 3 人硬规则<br>2. 管保质期、拉新闻、72h/关键词粗筛<br>3. 核对大模型交上来的名字是不是真英超球员<br>4. 合并存数据库，外网挂了自动降级 | 不去猜新闻语义；绝不因外部新闻源超时而卡死整个网站 |
+| **大模型·情报员（只负责读新闻写笔记）** | 把筛好的 15~30 条英文新闻摘要，整理成干净的中文风险卡片 + 原文证据句 | 禁止编造原文没写的伤病；禁止改球员身价/官方状态；**禁止直接给球员扣分** |
+| **大模型·主帅（决策 Agent，负责权衡拍板）** | 同时看「老预期分 + 点球/xGI 备注 + 伤停卡片」，决定谁当队长、要不要把高风险球员排除重排 | 凡是因新闻保守，必须明说信源让用户一眼看懂；用户反驳某条传闻时必须听用户的重算 |
 
 ---
 
@@ -92,10 +91,10 @@ flowchart TD
 ### 3.2 锚定 Deadline 节点的「双时间机制」与防丢策略
 严格区分两个独立时间参数，避免因刷新频率高而丢失几小时前的真实新闻：
 
-1. **刷新保质期（Refresh TTL）**——仅决定“隔多久重新拉一次外部源”，**不删除旧情报**：
-   - **平时（距 `deadline_time` > 24 小时）**：`TTL = 6 小时`（周一～周四白天变化慢，省流量与 Token）。
-   - **临战黄金期（距 `deadline_time` ≤ 24 小时）**：`TTL = 2 小时`（周五主帅发布会密集期，自动提高敏锐度）。
-   - **手动刷新兜底**：前端提供「刷新赛前情报」按钮，支持强制跳过 TTL 立即重拉，后端加 **5 分钟防连点冷却**（冷却内直接返回当前缓存与提示）。
+1. **自动刷新间隔（Refresh TTL）**——仅决定“你打开页面时，距离上次抓新闻超过多久后**程序自动再去上网查一次**”，**绝不删除旧情报**：
+   - **平时（距 `deadline_time` > 24 小时）**：`自动刷新间隔 = 6 小时`（周一～周四白天新闻变化慢，每 6 小时自动检查一次，省流量与 Token）。
+   - **临战黄金期（距 `deadline_time` ≤ 24 小时）**：`自动刷新间隔 = 2 小时`（周五～周六主帅发布会密集期，缩短间隔让程序检查得更勤快、消息更新鲜）。
+   - **手动刷新兜底**：前端提供「刷新赛前情报」按钮，应对“还没到 2 小时自动间隔但刚看到突发新闻”的插队场景；后端加 **5 分钟防连点冷却**（冷却内直接返回当前缓存与提示）。
 2. **新闻有效时间窗（Retention Window = 72 小时）**——决定一条情报在当前轮次保留多久：
    - 每次拉取仅过滤保留 `published_at` 在 **近 72 小时内** 的新闻（覆盖周中欧战伤情 + 周五赛前发布会，屏蔽两周前已过时的旧闻）。
 3. **SQLite 增量合并（Upsert 防 RSS 滚动丢失）**：
@@ -105,16 +104,17 @@ flowchart TD
      - 若本次拉取未再出现某名 4 小时前已入库的球员，只要其 `published_at` 仍在 72 小时有效窗内，**保留原记录不删除**；
      - 仅当切换到新 `gw`（自然隔离）或单条记录超过 72 小时过期时，查询层自动过滤隐藏。
 
-### 3.3 默认公开信源与零人工维护粗筛
-采用可配置的免费公开 RSS / JSON Feed 列表（单源超时设为 `6s`，失败跳过并记录告警）：
-1. **BBC Sport Football RSS**：`https://feeds.bbci.co.uk/sport/football/rss.xml`（权威英超伤停与发布会主源）
-2. **The Guardian Premier League RSS**：`https://www.theguardian.com/football/premierleague/rss`（深度覆盖赛前 Team News 与周中轮换）
-3. **FPL 垂直公开源（备选可配）**：如 Fantasy Football Scout RSS 或 Reddit `r/FantasyPL` 热门公开 JSON（作为社区发布会汇总补充；若被限流则自动跳过，不影响前两源）。
+### 3.3 默认公开信源（已实测可用）与零人工维护粗筛
+采用可配置的免费公开 RSS 列表（均为程序 `httpx` 直接解析的原始 XML，单源超时 `6s`，失败自动跳过不阻塞；支持自动继承系统代理 `HTTP_PROXY/HTTPS_PROXY`）：
+1. **Fantasy Football Scout RSS**（主力 FPL 垂直源）：`https://www.fantasyfootballscout.co.uk/feed/`（已实测 `200 application/rss+xml`，专注 FPL 赛前主帅发布会汇总、伤停与预测首发）
+2. **Sky Sports Football RSS**（主力主流媒体源）：`https://www.skysports.com/rss/12040`（已实测 `200 application/xml`，英国最核心的英超赛前伤停、停赛与换帅新闻）
+3. **BBC Sport Football RSS**（可选补充源）：`https://feeds.bbci.co.uk/sport/football/rss.xml`（海外/代理环境下已实测 `200 text/xml`；国内直连若超时则 6s 自动熔断跳过，不影响前两源）
+*(注：The Guardian RSS 实测存在反爬 JS 验证页，已剔除；浏览器直接打开 `.xml`/`/feed/` 链接可能显示原始代码或空白，属正常现象，后端程序可直接解析。)*
 
 **两步零维护过滤（绝不手动维护 600+ 球员名单）**：
 - **Step A：确定性粗筛（拉取后、进 LLM 前）**
   - 时间筛：仅保留近 72 小时文章；
-  - 文本筛：标题或摘要必须同时满足或命中以下规则——命中 **官方 `bootstrap-static` 自动获取的英超 20 队名/常见简称**，且命中 **固定英文伤停/轮换关键词表**（`injury`, `injured`, `doubt`, `ruled out`, `press conference`, `team news`, `rotation`, `rested`, `training`, `knock`, `fit`, `fitness`, `return`, `suspended`, `ban`, `hamstring`, `knee`, `ankle`, `illness`, `ill`, `lineup`, `starter`）。
+  - 文本筛：标题或摘要必须命中 **官方 `bootstrap-static` 自动获取的英超 20 队名/常见简称**，且命中 **固定英文 4 类赛前关键词表**（覆盖伤停、轮换、复出、换帅/角色变化：`injury`, `injured`, `doubt`, `ruled out`, `press conference`, `team news`, `rotation`, `rested`, `training`, `knock`, `fit`, `fitness`, `return`, `suspended`, `ban`, `hamstring`, `knee`, `ankle`, `illness`, `ill`, `lineup`, `starter`, `manager`, `sacked`, `penalty`, `penalties`, `tactical`, `free-kick`, `corner`）。
   - 去重截断：按标题/URL 去重，最多保留最近 **30 条**精简条目（每条仅含 `source`, `published_at`, `title`, `summary <= 300 字符`, `url`），确保单次提炼输入控制在 ~2,500 tokens 内。
 - **Step B：LLM 结构化提炼 + 确定性 `player_id` 对齐**
   - LLM（`temperature=0`）仅从这 ≤30 条摘要中提取明确提及的球员动态，输出严格 JSON：
@@ -199,6 +199,32 @@ flowchart TD
   - 左侧球场/名单中，命中外部情报的球员旁显示醒目小徽章（如 `⚠️ 情报`），悬停/点击弹出气泡显示中文摘要、来源、发布时间及原文外链；
   - 点球手在球员详情/悬停信息中标注 `点球手` 标识；
   - 顶部或账本栏增加轻量状态条：「赛前情报：更新于 X 小时前 · [刷新]」，全源不可用时温和提示「外部情报暂不可用，当前仅依据官方数据」。
+
+### 5.4 Prompt 设计草案（2 个大模型岗位）
+
+1. **新增：情报提炼员 Prompt（`backend/intel.py`，`temperature=0`）**：
+   ```text
+   你是 FPL 赛前情报提炼员。请只根据下方提供的英超新闻标题与摘要列表，提取明确提及具体英超球员的 4 类有效动态：
+   - injury（伤病/生病/停赛）
+   - rotation（可能轮休/替补风险）
+   - return（恢复合练/提前复出）
+   - role（换帅/点球手易主/战术位置显著变化）
+
+   严格遵守以下红线：
+   1. 绝不编造原文未提及的伤病或球员，没有明确点名具体球员的泛泛报道一律忽略；
+   2. 每条输出必须附上原文里的原句摘录（evidence_snippet）以及原文链接（article_url，必须与输入完全一致）；
+   3. 球员名使用英文原名，球队名使用英超官方英文队名，summary_zh 用 1 句自然简洁中文总结；
+   4. 仅输出合法 JSON（{"items": [...]}），若无有效球员动态则返回 {"items": []}。
+   ```
+2. **修改：主决策 Agent & Fast QA 新增规则条文（`backend/agent.py`）**：
+   ```text
+   - 角色与上限参考：比较相近预期分的队长或转会人选时，应结合工具返回的 role_tags（头号点球手/定位球手）与 xgi_per_90（进攻期望上限）做综合判断，切勿只机械比较单一预期分；
+   - 赛前外部情报使用与透明归因：
+     1. 若球员附带 intel_alert 且 risk_level="high"（如大概率缺阵/轮休），调用 suggest_best_lineup 或 simulate_and_validate_move 时应主动将其加入 exclude_player_ids 试算对比；
+     2. 若 risk_level="medium"，选队长趋于稳健并在理由中提醒替补顺位兜底；
+     3. 凡是因外部情报调整建议，必须在 diagnosis 或 reason_summary 中明确点名信源与摘要（如“据 Sky Sports 报道……”）；
+     4. 若用户在追问中明确否定某条外部传闻（如“他已合练，忽略那条伤病新闻”），必须遵从用户约束，忽略该条 intel_alert 按原底分重算。
+   ```
 
 ---
 
