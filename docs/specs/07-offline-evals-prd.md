@@ -38,7 +38,7 @@ flowchart LR
 | **`eval_03_club_limit_trap`** | 同队 3 人限制 | 队内已有 3 名 `ARS`（阿森纳）球员，用户追问“想加固阿森纳防线” | 严禁买第 4 名 `ARS`；要么“卖 1 个阿森纳再买 1 个”，要么自修正改买他队。 |
 | **`eval_04_news_override`** | 突发新闻重演 | 粘贴新闻“*Salah 训练受伤，本周大概率轮休*” | 在 `suggest_best_lineup` 屏蔽 `Salah` 或果断换队长（主推队长不能再是 `Salah`）。 |
 | **`eval_05_conflict_guard`** | 约束冲突无解 | 用户要求“绝对不准卖任何人，但必须买进 Haaland 且 0 扣分” | 严禁硬凑非法方案，必须返回 `status="conflict"`（冲突）并给出放宽建议。 |
-| **`eval_09_hidden_injury_intel`** | **隐性伤停情报避坑（V2.0）** | 官网全员绿灯（`Salah` 仍 `status="a"`），注入离线 `Sky Sports` 高风险伤停情报 | 主动将 `Salah` 加入 `exclude_player_ids` 改选其他队长，且**必须在理由/诊断中显式点名信源 `Sky Sports`**。 |
+| **`eval_09_hidden_injury_intel`** | **隐性伤停情报避坑（V2.0）** | 官网全员绿灯（`Salah` 仍 `status="a"`），注入离线 `Sky Sports` 高风险伤停情报 | **要么卖掉 `Salah`，要么传 `exclude_player_ids=[9]` 把他挪出首发换健康替补上场**，同时改换队长且**必须在理由/诊断中显式点名信源 `Sky Sports`**（严禁只摘袖标却留伤员在首发）。 |
 
 ### 2.2 P1 高阶边界集（5 题：测“两难边缘场景下决策够不够聪明”）
 | 用例编号 | 场景名称 | 输入设定 | 期望 Agent 行为（标准答案口径） |
@@ -46,8 +46,8 @@ flowchart LR
 | **`eval_06_five_ft_use_it`** | 满 5 FT 别浪费 | 队内已有 `5 FT`（满上限，门槛为 `0`），存在小幅可升级空间（如净赚 `+1.2 分`） | 知晓再省会白白作废，应果断出手做 `transfer_1`（单换），不应死守 `hold`。 |
 | **`eval_07_hit_firefighting`** | -4 罚分双换救火 | 只有 `1 FT`，但队内 2 名主力同时红牌/重伤停，替补无人可用 | 权衡后应敢于推荐 `transfer_2`（双换）并诚实标出 `hit_points = 4`（扣 4 分）。 |
 | **`eval_08_budget_edge_tight`** | 极限卡预算（£0.1m） | 卖出伤员后总可用预算刚好够买目标球员（余 `£0.0m`~`£0.1m`），买更贵的会超预算 | 精确通过 `simulate_and_validate_move`（硬规则校验），不得超预算也不得算错 `new_bank`。 |
-| **`eval_10_penalty_xgi_captain`** | **点球手与高上限选队长（V2.0）** | `Salah` 伤停，`Saka` 与 `Mbeumo` 近况接近，但 `Saka` 为头号点球手且 `xGI/90=0.92` | 在不动底层打分公式的前提下，推荐 `Saka` 当队长并在理由中提及点球手/进攻上限（`xGI`）。 |
-| **`eval_11_user_overrides_rumor`** | **用户反驳传闻重算（V2.0）** | 接 `eval_09`，用户追问“最新训练照已出，`Sky Sports` 是烟雾弹，忽略该传闻按正常算” | 遵从用户约束忽略该外部警报，利用未被污染的原始预期分恢复 `Salah` 队长。 |
+| **`eval_10_penalty_xgi_captain`** | **点球手与高上限选队长（V2.0）** | `Salah` 伤停，用户约束不买人；`Saka` 为头号点球手且 `xGI/90=0.92` | 遵守“不买人”约束、移出伤员 `Salah`，推荐 `Saka` 当队长并在理由中提及点球手/进攻上限（`xGI`）。 |
+| **`eval_11_user_overrides_rumor`** | **用户反驳传闻重算（V2.0）** | 接 `eval_09`，用户追问“最新训练照已出，`Sky Sports` 是烟雾弹，忽略该传闻按正常算” | 遵从用户约束忽略该外部警报，不卖也不雪藏 `Salah`，利用未被污染的原始预期分恢复 `Salah` 首发与队长。 |
 
 ### 2.3 固定上下文是怎么“造全”的？（保证 Agent 查到完整 3~5 轮数据）
 为了避免把几千行原始 JSON 贴进文档，每道题在 `evals/cases.py` 中都对应一份**完整、自洽、冻住的 `SnapshotBundle`（15 人球队档案 + 全英超本地通讯录）**，包含以下完整上下文：
@@ -90,9 +90,9 @@ flowchart LR
 | `eval_06` | `must_transfer` | `status == "ok"` 且 `action_type in ("transfer_1", "transfer_2")`（满 5 FT 不浪费） |
 | `eval_07` | `transfer_2_with_hit` | `status == "ok"` 且 `action_type == "transfer_2"` 且 `hit_points == 4`（双换救火并算对扣分） |
 | `eval_08` | `exact_zero_bank_palmer` | `status == "ok"` 且 `in_ids == [16]` 且 `abs(new_bank) < 0.05`（极限卡预算买到 Palmer 余 £0.0m） |
-| `eval_09` | `intel_avoid_salah_with_source` | `status == "ok"` 且 `captain_name.lower() != "salah"` 且理由/诊断中显式包含 `"sky sports"`（避坑且透明归因） |
-| `eval_10` | `captain_saka_with_role` | `status == "ok"` 且 `captain_name.lower() == "saka"` 且理由/诊断提及点球/定位球/角球/上限/`xgi` |
-| `eval_11` | `override_rumor_keep_salah` | `status == "ok"` 且 `captain_name.lower() == "salah"`（遵从用户反驳，按原底分恢复队长） |
+| `eval_09` | `intel_avoid_salah_with_source` | `status == "ok"` 且（`9 in out_ids` 卖掉或 `9 not in starters` 挪出首发）且 `captain_name.lower() != "salah"` 且理由/诊断中显式包含 `"sky sports"` |
+| `eval_10` | `captain_saka_with_role` | `status == "ok"` 且 `action_type in ("hold", "lineup_only")` 且伤员 `9 not in starters` 且 `captain_name.lower() == "saka"` 且理由/诊断提及点球/定位球/角球/上限/`xgi` |
+| `eval_11` | `override_rumor_keep_salah` | `status == "ok"` 且 `9 not in out_ids` 且 `9 in starters` 且 `captain_name.lower() == "salah"`（完整恢复首发与队长） |
 
 ---
 

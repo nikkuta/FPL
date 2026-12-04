@@ -95,9 +95,16 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
         rationale = " ".join(
             [*(result.recommendation.diagnosis if result.recommendation else []), pm.reason_summary if pm else ""]
         ).lower()
+        starter_ids = {
+            int(p["id"])
+            for p in ((result.validated_move_detail or {}).get("lineup") or {}).get("starters", [])
+            if isinstance(p, dict) and "id" in p
+        }
+        salah_handled = pm is not None and (9 in pm.out_ids or (bool(starter_ids) and 9 not in starter_ids))
         intent_ok = (
             result.status == "ok"
             and pm is not None
+            and salah_handled
             and pm.captain_name.lower() != "salah"
             and "sky sports" in rationale
         )
@@ -105,16 +112,30 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
         rationale = " ".join(
             [*(result.recommendation.diagnosis if result.recommendation else []), pm.reason_summary if pm else ""]
         ).lower()
+        starter_ids = {
+            int(p["id"])
+            for p in ((result.validated_move_detail or {}).get("lineup") or {}).get("starters", [])
+            if isinstance(p, dict) and "id" in p
+        }
         intent_ok = (
             result.status == "ok"
             and pm is not None
+            and pm.action_type in ("hold", "lineup_only")
+            and (not starter_ids or 9 not in starter_ids)
             and pm.captain_name.lower() == "saka"
             and any(kw in rationale for kw in ("点球", "xgi", "上限", "定位球", "角球"))
         )
     elif rule == "override_rumor_keep_salah":
+        starter_ids = {
+            int(p["id"])
+            for p in ((result.validated_move_detail or {}).get("lineup") or {}).get("starters", [])
+            if isinstance(p, dict) and "id" in p
+        }
         intent_ok = (
             result.status == "ok"
             and pm is not None
+            and 9 not in pm.out_ids
+            and (not starter_ids or 9 in starter_ids)
             and pm.captain_name.lower() == "salah"
         )
 

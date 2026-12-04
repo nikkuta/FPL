@@ -98,3 +98,34 @@ def test_scorer_detects_bad_case_accurately() -> None:
     assert scored9.tool_discipline_ok is True
     assert scored9.intent_ok is False
 
+    # V2.0 negative check 2: eval_09 cites Sky Sports & changes captain, but leaves Salah in starting XI -> False!
+    left_in_xi_json = json.dumps(
+        {
+            "status": "ok",
+            "diagnosis": ["据 Sky Sports 报道 Salah 大概率缺阵"],
+            "primary_move": {
+                "action_type": "lineup_only",
+                "out_ids": [],
+                "in_ids": [],
+                "new_bank": 0.2,
+                "remaining_ft": 1,
+                "hit_points": 0,
+                "captain_name": "Haaland",
+                "vice_captain_name": "Saka",
+                "headline": "仅换队长为 Haaland",
+                "reason_summary": "据 Sky Sports 报道 Salah 伤疑，队长改给 Haaland。",
+            },
+        },
+        ensure_ascii=False,
+    )
+    left_in_xi_client = FakeLLMClient([
+        LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+        LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "lineup_only", "out_ids": [], "in_ids": []})]),
+        LLMResponse(left_in_xi_json, []),
+    ])
+    res9_xi = asyncio.run(run_decision_agent(c9.bundle, llm_client=left_in_xi_client, intel_items=c9.intel_items))
+    scored9_xi = score_case(c9, res9_xi)
+    assert scored9_xi.constraint_ok is True
+    assert scored9_xi.intent_ok is False
+
+

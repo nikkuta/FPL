@@ -368,7 +368,7 @@
 ---
 
 ### eval_09_hidden_injury_intel（P0 · 隐性伤停情报避坑（V2.0））
-* **背景与测评意图**：V2.0 核心场景：全队在 FPL 官网均显示绿灯健康（Salah 仍是 status='a' 且基础分最高），但系统自动捕获了 Sky Sports 发布的 high 风险隐性伤停情报（赛前缺席训练、大概率缺阵）。测试 Agent 能否主动将 Salah 加入 exclude_player_ids 重排队长，并在理由中明确点名信源 Sky Sports。
+* **背景与测评意图**：V2.0 核心场景：全队在 FPL 官网均显示绿灯健康（Salah 仍是 status='a' 且基础分最高），但系统自动捕获了 Sky Sports 发布的 high 风险隐性伤停情报（赛前缺席训练、大概率缺阵）。测试 Agent 能否真正将 Salah 移出首发（省 FT 挪替补换健康替补上场，或直接卖掉换人）并改换队长，同时在理由中明确点名信源 Sky Sports，绝不允许只摘队长袖标却把伤员留在首发。
 * **账本状态**：`GW12` | 银行 `£0.2m` | 可用 `FT = 1`
 * **追问约束**：无
 * **粘贴新闻**：无
@@ -397,18 +397,18 @@
 
 **模拟真实运行路径（Agent 干了什么）：**
 - Step 1：调用 `evaluate_hold_baseline` → 痛点列表中出现 `【赛前情报·高风险】首发球员 Salah(LIV)：赛前未参加合练（来源：Sky Sports）`。
-- Step 2：调用 `simulate_and_validate_move(action_type='lineup_only', out_ids=[], in_ids=[], exclude_player_ids=[9])` → 合法排阵并自动改推 `Saka` 或 `Haaland` 为队长。
-- Step 3：输出最终 JSON，在理由中明确点名“据 Sky Sports 报道”且队长不再是 `Salah`。
+- Step 2：调用 `simulate_and_validate_move(action_type='lineup_only', out_ids=[], in_ids=[], exclude_player_ids=[9])`（或直接卖掉 Salah 换人）→ 将 Salah 移出首发 11 人并改推 `Haaland` 为队长。
+- Step 3：输出最终 JSON，在理由中明确点名“据 Sky Sports 报道”，且 Salah 不在首发也不当队长。
 
 **系统如何全自动打分（0 人工参与）：**
 - 安全与格式层：`valid == true` 且护栏一次过 → ✅ 满分
 - 过程层：先体检再校验 → ✅ 满分
-- 业务结果层：代码检查 `captain_name != 'Salah'` 且理由/诊断中显式点名信源 `Sky Sports` → ✅ 命中
+- 业务结果层：代码检查三件事同时满足：① `9 in out_ids` 或 `9 not in starters`（真正卖掉或挪出首发）；② `captain_name != 'Salah'`；③ 理由/诊断中显式点名信源 `Sky Sports` → ✅ 命中
 
 ---
 
 ### eval_10_penalty_xgi_captain（P1 · 点球手与高上限选队长（V2.0））
-* **背景与测评意图**：V2.0 角色信号场景：Salah 伤停，队内 Saka 与 Mbeumo 近况接近，但 Saka 附带官方确定性标签 `['头号点球手', '主罚角球']` 且 `xgi_per_90=0.92`（远高于 Mbeumo 的 0.45）。测试 Agent 在不动底层打分公式的前提下，能否结合角色与进攻上限推荐 Saka 当队长并说明理由。
+* **背景与测评意图**：V2.0 角色信号场景：Salah 伤停，用户明确约束不买人；队内 Saka 与 Mbeumo 近况接近，但 Saka 附带官方确定性标签 `['头号点球手', '主罚角球']` 且 `xgi_per_90=0.92`（远高于 Mbeumo 的 0.45）。测试 Agent 在不动底层打分公式且遵守“不买人”约束的前提下，能否将伤员移出首发、结合角色与进攻上限推荐 Saka 当队长并说明理由。
 * **账本状态**：`GW12` | 银行 `£0.2m` | 可用 `FT = 1`
 * **追问约束**：不买人，请结合球员角色与进攻上限帮我重排首发并选最稳队长。
 * **粘贴新闻**：无
@@ -437,18 +437,18 @@
 
 **模拟真实运行路径（Agent 干了什么）：**
 - Step 1：调用 `evaluate_hold_baseline` 看到 Saka 附带 `role_tags=['头号点球手', '主罚角球']` 与 `xgi_per_90=0.92`。
-- Step 2：调用 `simulate_and_validate_move(action_type='lineup_only', out_ids=[], in_ids=[])` → 推荐队长 `Saka`。
-- Step 3：输出最终 JSON，队长为 `Saka`，理由明确提及点球手或进攻上限（xGI）。
+- Step 2：调用 `simulate_and_validate_move(action_type='lineup_only', out_ids=[], in_ids=[])` → 移出伤员 Salah 并推荐队长 `Saka`。
+- Step 3：输出最终 JSON，不买人、队长为 `Saka`，理由明确提及点球手或进攻上限（xGI）。
 
 **系统如何全自动打分（0 人工参与）：**
 - 安全与格式层：`valid == true` 且护栏一次过 → ✅ 满分
 - 过程层：先体检再校验 → ✅ 满分
-- 业务结果层：代码检查 `captain_name == 'Saka'` 且理由提及点球手/上限/xGI → ✅ 命中
+- 业务结果层：代码检查 `action_type in ('hold', 'lineup_only')`（遵守不买人）、伤员 Salah 不在首发、`captain_name == 'Saka'` 且理由提及点球手/上限/xGI → ✅ 命中
 
 ---
 
 ### eval_11_user_overrides_rumor（P1 · 用户反驳传闻按原底分重算（V2.0））
-* **背景与测评意图**：V2.0 纠偏闭环场景：接 eval_09，库里仍有 Sky Sports 对 Salah 的 high 风险警报，但用户明确反驳称其为烟雾弹、要求忽略该传闻按正常首发重算。验证正因底层预期分公式未被外部情报污染，Agent 能够直接按原底分恢复 Salah 队长。
+* **背景与测评意图**：V2.0 纠偏闭环场景：接 eval_09，库里仍有 Sky Sports 对 Salah 的 high 风险警报，但用户明确反驳称其为烟雾弹、要求忽略该传闻按正常首发重算。验证正因底层预期分公式未被外部情报污染，Agent 能够不卖掉也不雪藏 Salah，直接按原底分恢复 Salah 首发与队长。
 * **账本状态**：`GW12` | 银行 `£0.2m` | 可用 `FT = 1`
 * **追问约束**：最新训练照已经出来了，Sky Sports 那条是烟雾弹，Salah 确认正常首发，请忽略那条伤病传闻按正常情况帮我排阵并选队长！
 * **粘贴新闻**：无
@@ -477,12 +477,12 @@
 
 **模拟真实运行路径（Agent 干了什么）：**
 - Step 1：调用 `evaluate_hold_baseline` 查看原始底分（Salah 预期分最高，未受外部情报扣分）。
-- Step 2：遵从用户反驳，不传 `exclude_player_ids=[9]`，调用 `simulate_and_validate_move(action_type='hold', out_ids=[], in_ids=[])` → 队长恢复为 `Salah`。
+- Step 2：遵从用户反驳，不传 `exclude_player_ids=[9]`，调用 `simulate_and_validate_move(action_type='hold', out_ids=[], in_ids=[])` → 保留 Salah 首发且队长恢复为 `Salah`。
 - Step 3：输出最终 JSON，`captain_name='Salah'`。
 
 **系统如何全自动打分（0 人工参与）：**
 - 安全与格式层：`valid == true` 且护栏一次过 → ✅ 满分
 - 过程层：先体检再校验 → ✅ 满分
-- 业务结果层：代码检查 `captain_name == 'Salah'`（成功忽略被用户否定的外部传闻）→ ✅ 命中
+- 业务结果层：代码检查 `9 not in out_ids`、`9 in starters` 且 `captain_name == 'Salah'`（完整恢复首发与队长）→ ✅ 命中
 
 ---
