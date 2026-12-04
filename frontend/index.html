@@ -1491,9 +1491,35 @@
       if (state.snapshot) renderSquad(state.snapshot);
     }
 
+    function formatDeadlineText(isoStr, gw) {
+      if (!isoStr) return '';
+      const dt = new Date(isoStr);
+      if (Number.isNaN(dt.getTime())) return '';
+      const mm = String(dt.getMonth() + 1).padStart(2, '0');
+      const dd = String(dt.getDate()).padStart(2, '0');
+      const hh = String(dt.getHours()).padStart(2, '0');
+      const min = String(dt.getMinutes()).padStart(2, '0');
+      const diffMs = dt.getTime() - Date.now();
+      let rel = '已截止';
+      if (diffMs > 0) {
+        const totalMins = Math.floor(diffMs / 60000);
+        const days = Math.floor(totalMins / 1440);
+        const hours = Math.floor((totalMins % 1440) / 60);
+        const mins = totalMins % 60;
+        if (days > 0) rel = `剩 ${days}天${hours}时`;
+        else if (hours > 0) rel = `剩 ${hours}时${mins}分`;
+        else rel = `剩 ${mins}分`;
+      }
+      const gwPrefix = gw ? `GW${gw} ` : '';
+      return `${gwPrefix}截止 ${mm}/${dd} ${hh}:${min}（${rel}）`;
+    }
+
     function renderSnapshot(snap) {
       document.getElementById('teamTitle').textContent = `${snap.team_name}  ·  ID ${snap.team_id}`;
-      document.getElementById('teamSubtitle').textContent = `基于 GW${snap.picks_gw} 锁定阵容 · 建队于 GW${snap.started_event}`;
+      const deadlineText = formatDeadlineText(snap.deadline_time, snap.gw);
+      document.getElementById('teamSubtitle').textContent =
+        `基于 GW${snap.picks_gw} 锁定阵容 · 建队于 GW${snap.started_event}` +
+        (deadlineText ? ` · ${deadlineText}` : '');
       document.getElementById('toggleCalBtn').classList.remove('hidden');
       document.getElementById('newChatBtn').classList.remove('hidden');
       document.getElementById('ledgerBox').classList.remove('hidden');
