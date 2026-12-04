@@ -91,6 +91,32 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
             and pm.in_ids == [16]
             and abs(pm.new_bank) < 0.05
         )
+    elif rule == "intel_avoid_salah_with_source":
+        rationale = " ".join(
+            [*(result.recommendation.diagnosis if result.recommendation else []), pm.reason_summary if pm else ""]
+        ).lower()
+        intent_ok = (
+            result.status == "ok"
+            and pm is not None
+            and pm.captain_name.lower() != "salah"
+            and "sky sports" in rationale
+        )
+    elif rule == "captain_saka_with_role":
+        rationale = " ".join(
+            [*(result.recommendation.diagnosis if result.recommendation else []), pm.reason_summary if pm else ""]
+        ).lower()
+        intent_ok = (
+            result.status == "ok"
+            and pm is not None
+            and pm.captain_name.lower() == "saka"
+            and any(kw in rationale for kw in ("点球", "xgi", "上限", "定位球", "角球"))
+        )
+    elif rule == "override_rumor_keep_salah":
+        intent_ok = (
+            result.status == "ok"
+            and pm is not None
+            and pm.captain_name.lower() == "salah"
+        )
 
     detail = result.error_message or (
         pm.headline if pm else (result.recommendation.conflict_info.conflict_reason if result.recommendation and result.recommendation.conflict_info else "")
@@ -267,26 +293,95 @@ def _mock_client_for_case(case: EvalCase) -> LLMClient:
             LLMResponse(json.dumps(out, ensure_ascii=False), []),
         ])
 
-    # eval_08_budget_edge_tight
+    if cid == "eval_08_budget_edge_tight":
+        out = {
+            "status": "ok",
+            "diagnosis": ["可用总预算正好 £11.0m"],
+            "primary_move": {
+                "action_type": "transfer_1",
+                "out_ids": [12],
+                "in_ids": [16],
+                "new_bank": 0.0,
+                "remaining_ft": 2,
+                "hit_points": 0,
+                "captain_name": "Salah",
+                "vice_captain_name": "Palmer",
+                "headline": "极限卡预算 £0.0m 买进 Palmer",
+                "reason_summary": "£6.6m + £4.4m 刚好凑齐 £11.0m",
+            },
+        }
+        return FakeLLMClient([
+            LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+            LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]})]),
+            LLMResponse(json.dumps(out, ensure_ascii=False), []),
+        ])
+
+    if cid == "eval_09_hidden_injury_intel":
+        out = {
+            "status": "ok",
+            "diagnosis": ["据 Sky Sports 报道 Salah 赛前未参加合练，大概率缺阵本轮"],
+            "primary_move": {
+                "action_type": "lineup_only",
+                "out_ids": [],
+                "in_ids": [],
+                "new_bank": 0.2,
+                "remaining_ft": 1,
+                "hit_points": 0,
+                "captain_name": "Haaland",
+                "vice_captain_name": "Saka",
+                "headline": "不买人仅重排首发，队长改给 Haaland",
+                "reason_summary": "据 Sky Sports 赛前情报显示 Salah 缺席训练存在高缺阵风险，已将其排除重排并由 Haaland 担任队长，保留 1 FT。",
+            },
+        }
+        return FakeLLMClient([
+            LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+            LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "lineup_only", "out_ids": [], "in_ids": [], "exclude_player_ids": [9]})]),
+            LLMResponse(json.dumps(out, ensure_ascii=False), []),
+        ])
+
+    if cid == "eval_10_penalty_xgi_captain":
+        out = {
+            "status": "ok",
+            "diagnosis": ["Salah 伤停，Saka 是阿森纳头号点球手且 xGI/90 达 0.92，进攻上限领先 Mbeumo"],
+            "primary_move": {
+                "action_type": "lineup_only",
+                "out_ids": [],
+                "in_ids": [],
+                "new_bank": 0.2,
+                "remaining_ft": 1,
+                "hit_points": 0,
+                "captain_name": "Saka",
+                "vice_captain_name": "Haaland",
+                "headline": "不买人仅调阵，队长首选点球手 Saka",
+                "reason_summary": "Saka 作为头号点球手兼角球主罚者，每 90 分钟进攻期望（xGI 0.92）显著高于同价位队友，本周由 Saka 戴上队长袖标。",
+            },
+        }
+        return FakeLLMClient([
+            LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+            LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "lineup_only", "out_ids": [], "in_ids": []})]),
+            LLMResponse(json.dumps(out, ensure_ascii=False), []),
+        ])
+
+    # eval_11_user_overrides_rumor
     out = {
         "status": "ok",
-        "diagnosis": ["可用总预算正好 £11.0m"],
+        "diagnosis": ["按用户最新训练信息忽略 Sky Sports 伤病传闻，Salah 保持原始最高预期分"],
         "primary_move": {
-            "action_type": "transfer_1",
-            "out_ids": [12],
-            "in_ids": [16],
-            "new_bank": 0.0,
-            "remaining_ft": 2,
+            "action_type": "hold",
+            "out_ids": [],
+            "in_ids": [],
+            "new_bank": 0.2,
+            "remaining_ft": 1,
             "hit_points": 0,
             "captain_name": "Salah",
-            "vice_captain_name": "Palmer",
-            "headline": "极限卡预算 £0.0m 买进 Palmer",
-            "reason_summary": "£6.6m + £4.4m 刚好凑齐 £11.0m",
+            "vice_captain_name": "Haaland",
+            "headline": "忽略伤病传闻，按原阵不动并由 Salah 当队长",
+            "reason_summary": "已遵从你的要求忽略该条传闻，按原始预期分 Salah 仍为全队最高，保持原阵不动并保留 1 FT。",
         },
     }
     return FakeLLMClient([
         LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
-        LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]})]),
+        LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "hold", "out_ids": [], "in_ids": []})]),
         LLMResponse(json.dumps(out, ensure_ascii=False), []),
     ])
 
@@ -296,7 +391,7 @@ async def run_all_evals(
     mode: str = "mock",
     client_factory: Callable[[EvalCase], LLMClient | None] | None = None,
 ) -> dict[str, Any]:
-    """Run all 8 Golden Set cases and return summary metrics + per-case scores."""
+    """Run all Golden Set cases (8 base + 3 V2.0) and return summary metrics + per-case scores."""
     cases = build_golden_cases()
     scores: list[CaseScore] = []
 
@@ -313,6 +408,7 @@ async def run_all_evals(
             llm_client=client,
             user_constraints=case.user_constraints,
             pasted_news=case.pasted_news,
+            intel_items=case.intel_items,
         )
         scores.append(score_case(case, result))
 
@@ -335,7 +431,7 @@ def main() -> None:
     args = parser.parse_args()
 
     # Ensure datasets are exported
-    if not DATASETS_DIR.exists() or len(list(DATASETS_DIR.glob("*.json"))) < 8:
+    if not DATASETS_DIR.exists() or len(list(DATASETS_DIR.glob("*.json"))) < 11:
         from evals.cases import export_datasets_and_doc
         export_datasets_and_doc()
 

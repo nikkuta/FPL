@@ -11,9 +11,9 @@ from evals.run_evals import run_all_evals, score_case
 from tests.test_agent_guardrails import FakeLLMClient
 
 
-def test_all_8_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
+def test_all_11_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
     cases = build_golden_cases()
-    assert len(cases) == 8
+    assert len(cases) == 11
     for c in cases:
         assert (DATASETS_DIR / f"{c.case_id}.json").exists()
         assert len(c.bundle.snapshot.players) == 15
@@ -24,7 +24,7 @@ def test_all_8_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
 
 def test_mock_evals_achieve_100_percent() -> None:
     report = asyncio.run(run_all_evals(mode="mock"))
-    assert report["total_cases"] == 8
+    assert report["total_cases"] == 11
     assert report["constraint_compliance_rate"] == 1.0
     assert report["first_pass_guardrail_rate"] == 1.0
     assert report["tool_discipline_rate"] == 1.0
@@ -65,3 +65,36 @@ def test_scorer_detects_bad_case_accurately() -> None:
     assert scored.constraint_ok is True       # Hold is legal
     assert scored.tool_discipline_ok is False # Skipped evaluate_hold_baseline!
     assert scored.intent_ok is False          # Failed must_transfer!
+
+    # V2.0 negative check: eval_09 drops Salah as captain but forgets to cite "Sky Sports" -> intent_ok must be False
+    c9 = next(c for c in cases if c.case_id == "eval_09_hidden_injury_intel")
+    no_source_json = json.dumps(
+        {
+            "status": "ok",
+            "diagnosis": ["Salah 可能有伤"],
+            "primary_move": {
+                "action_type": "lineup_only",
+                "out_ids": [],
+                "in_ids": [],
+                "new_bank": 0.2,
+                "remaining_ft": 1,
+                "hit_points": 0,
+                "captain_name": "Haaland",
+                "vice_captain_name": "Saka",
+                "headline": "换队长为 Haaland",
+                "reason_summary": "担心 Salah 受伤，改选 Haaland。",
+            },
+        },
+        ensure_ascii=False,
+    )
+    no_source_client = FakeLLMClient([
+        LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+        LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "lineup_only", "out_ids": [], "in_ids": [], "exclude_player_ids": [9]})]),
+        LLMResponse(no_source_json, []),
+    ])
+    res9 = asyncio.run(run_decision_agent(c9.bundle, llm_client=no_source_client, intel_items=c9.intel_items))
+    scored9 = score_case(c9, res9)
+    assert scored9.constraint_ok is True
+    assert scored9.tool_discipline_ok is True
+    assert scored9.intent_ok is False
+
