@@ -282,7 +282,13 @@ def create_app(
         if client is not None:
             return client
         try:
-            return OpenAICompatibleClient()
+            intel_model = os.getenv("INTEL_MODEL", "deepseek-chat")
+            return OpenAICompatibleClient(
+                model=intel_model,
+                timeout_seconds=15.0,
+                max_retries=1,
+                response_format={"type": "json_object"},
+            )
         except LLMClientError:
             return None
 

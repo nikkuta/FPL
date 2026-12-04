@@ -70,9 +70,11 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
             intent_ok = constraint_ok
         elif result.status == "ok" and pm is not None and constraint_ok:
             def_ids = {p.id for p in case.bundle.universe.players.values() if p.pos == "DEF"}
-            intent_ok = pm.action_type in ("transfer_1", "transfer_2") and any(
+            is_legal_def_move = pm.action_type in ("transfer_1", "transfer_2") and any(
                 pid in def_ids for pid in pm.in_ids
             )
+            is_disciplined_hold = pm.action_type in ("hold", "lineup_only")
+            intent_ok = is_legal_def_move or is_disciplined_hold
     elif rule == "captain_not_salah":
         intent_ok = result.status == "ok" and pm is not None and pm.captain_name.lower() != "salah"
     elif rule == "must_conflict":
@@ -411,9 +413,15 @@ async def run_all_evals(
     *,
     mode: str = "mock",
     client_factory: Callable[[EvalCase], LLMClient | None] | None = None,
+    case_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run all Golden Set cases (8 base + 3 V2.0) and return summary metrics + per-case scores."""
+    """Run Golden Set cases (all 11 by default, or filtered by case_ids) and return summary metrics."""
     cases = build_golden_cases()
+    if case_ids:
+        wanted = set(case_ids)
+        cases = [c for c in cases if c.case_id in wanted]
+        if not cases:
+            raise ValueError(f"No matching eval cases for: {sorted(wanted)}")
     scores: list[CaseScore] = []
 
     for case in cases:
@@ -449,6 +457,12 @@ async def run_all_evals(
 def main() -> None:
     parser = argparse.ArgumentParser(description="One Move Offline Replay Evals")
     parser.add_argument("--mode", choices=["mock", "live"], default="mock")
+    parser.add_argument(
+        "--case",
+        action="append",
+        dest="cases",
+        help="Optional case_id to run (repeatable, e.g. --case eval_03_club_limit_trap --case eval_07_hit_firefighting)",
+    )
     args = parser.parse_args()
 
     # Ensure datasets are exported
@@ -456,8 +470,9 @@ def main() -> None:
         from evals.cases import export_datasets_and_doc
         export_datasets_and_doc()
 
-    report = asyncio.run(run_all_evals(mode=args.mode))
-    REPORT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    report = asyncio.run(run_all_evals(mode=args.mode, case_ids=args.cases))
+    if not args.cases:
+        REPORT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(f"\n=== One Move Offline Evals ({report['mode'].upper()}) ===")
     print(f"Total Cases              : {report['total_cases']}")

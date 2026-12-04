@@ -315,3 +315,35 @@ def test_get_or_refresh_all_sources_fail_graceful_degradation(tmp_path: Path) ->
     assert res.meta.status == "failed"
     assert res.items == []
     assert fake_llm.call_count == 0
+
+
+def test_openai_client_omits_empty_tools_and_forwards_response_format() -> None:
+    from types import SimpleNamespace
+    from backend.agent import OpenAICompatibleClient
+
+    client = OpenAICompatibleClient(
+        api_key="test-key",
+        base_url="https://example.invalid",
+        model="deepseek-chat",
+        timeout_seconds=15.0,
+        max_retries=1,
+        response_format={"type": "json_object"},
+    )
+    assert client.model == "deepseek-chat"
+    assert client.max_retries == 1
+    assert client.response_format == {"type": "json_object"}
+
+    captured: dict[str, Any] = {}
+
+    async def fake_create(**kwargs: Any) -> Any:
+        captured.update(kwargs)
+        msg = SimpleNamespace(content='{"items": []}', tool_calls=[])
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+    client._client.chat.completions.create = fake_create  # type: ignore[method-assign]
+    resp = asyncio.run(client.complete([{"role": "user", "content": "hi"}], tools=[]))
+    assert resp.content == '{"items": []}'
+    assert "tools" not in captured
+    assert captured["model"] == "deepseek-chat"
+    assert captured["response_format"] == {"type": "json_object"}
+
