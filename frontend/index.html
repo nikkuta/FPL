@@ -508,6 +508,10 @@
       border: 2px solid #fbbf24;
       box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.25), 0 8px 18px rgba(0, 0, 0, 0.4);
     }
+    .p-card.hl-in {
+      border: 2px solid #10b981;
+      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.28), 0 8px 18px rgba(0, 0, 0, 0.4);
+    }
     .p-ribbon {
       position: absolute;
       top: -9px;
@@ -521,6 +525,21 @@
     }
     .p-ribbon.sell { background: #ef4444; color: #fff; }
     .p-ribbon.rec-c { background: #fbbf24; color: #1c1303; }
+    .p-ribbon.rec-in { background: #10b981; color: #052e16; }
+    .lineup-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin: 10px 0 12px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(16, 185, 129, 0.08);
+      border: 1px solid rgba(16, 185, 129, 0.28);
+      font-size: 12.5px;
+      line-height: 1.5;
+    }
     .p-jersey {
       width: 26px;
       height: 22px;
@@ -1469,6 +1488,7 @@
       const lineup = state.qaPayloads[qaKey];
       if (!lineup || !state.snapshot) return;
       state.previewLineup = lineup;
+      state.previewInPlayers = [];
       const capName = lineup.captain?.name || '-';
       const formStr = lineup.formation ? `（${lineup.formation} · 队长 ${capName}）` : '';
       document.getElementById('previewBannerText').textContent =
@@ -1477,8 +1497,25 @@
       renderSquad(state.snapshot);
     }
 
+    function previewDecisionLineup(decKey) {
+      const entry = state.qaPayloads[decKey];
+      const lineup = entry?.lineup;
+      if (!lineup || !state.snapshot) return;
+      state.previewLineup = lineup;
+      state.previewInPlayers = entry.inPlayers || [];
+      const capName = lineup.captain?.name || '-';
+      const inNames = state.previewInPlayers.map(p => p.name).filter(Boolean);
+      const inPart = inNames.length ? ` · 含转入 ${inNames.join(' / ')}` : '';
+      const formStr = lineup.formation ? `（${lineup.formation}${inPart} · 队长 ${capName}）` : '';
+      document.getElementById('previewBannerText').textContent =
+        `✨ 当前为体检推荐阵容预览${formStr}（仅预览，未修改官网阵容）`;
+      document.getElementById('previewBanner').classList.remove('hidden');
+      renderSquad(state.snapshot);
+    }
+
     function clearLineupPreview() {
       state.previewLineup = null;
+      state.previewInPlayers = [];
       document.getElementById('previewBanner').classList.add('hidden');
       if (state.snapshot) renderSquad(state.snapshot);
     }
@@ -1665,17 +1702,48 @@
       const container = document.getElementById('squadContainer');
       let effectivePlayers = snap.players;
       if (state.previewLineup && Array.isArray(state.previewLineup.starters) && Array.isArray(state.previewLineup.bench)) {
-        const starterIds = new Set(state.previewLineup.starters.map(x => x.id));
-        const benchOrderMap = new Map(state.previewLineup.bench.map((x, idx) => [x.id, idx + 1]));
+        const byId = new Map(snap.players.map(p => [p.id, p]));
+        const inCostMap = new Map((state.previewInPlayers || []).map(p => [p.id, Number(p.now_cost || 0)]));
         const capId = state.previewLineup.captain?.id;
         const vcId = state.previewLineup.vice_captain?.id;
-        effectivePlayers = snap.players.map(p => ({
-          ...p,
-          is_starter: starterIds.has(p.id),
-          bench_order: starterIds.has(p.id) ? 0 : (benchOrderMap.get(p.id) ?? p.bench_order),
-          is_captain: capId ? p.id === capId : p.is_captain,
-          is_vice_captain: vcId ? p.id === vcId : p.is_vice_captain,
-        }));
+        const buildPreviewPlayer = (item, isStarter, benchOrder) => {
+          const existing = byId.get(item.id);
+          if (existing) {
+            return {
+              ...existing,
+              is_starter: isStarter,
+              bench_order: benchOrder,
+              is_captain: capId ? item.id === capId : existing.is_captain,
+              is_vice_captain: vcId ? item.id === vcId : existing.is_vice_captain,
+              is_transferred_in: false,
+            };
+          }
+          return {
+            id: item.id,
+            name: item.name,
+            pos: item.pos,
+            team: item.team,
+            selling_price: inCostMap.get(item.id) ?? 0,
+            price_is_estimated: false,
+            form: null,
+            expected_pts: typeof item.expected_pts === 'number' ? item.expected_pts : null,
+            status: 'a',
+            chance_of_playing: 100,
+            news: '',
+            role_tags: item.role_tags || [],
+            xgi_per_90: item.xgi_per_90 || 0,
+            next_3_fdr: [],
+            is_starter: isStarter,
+            bench_order: benchOrder,
+            is_captain: capId ? item.id === capId : false,
+            is_vice_captain: vcId ? item.id === vcId : false,
+            is_transferred_in: true,
+          };
+        };
+        effectivePlayers = [
+          ...state.previewLineup.starters.map(item => buildPreviewPlayer(item, true, 0)),
+          ...state.previewLineup.bench.map((item, idx) => buildPreviewPlayer(item, false, idx + 1)),
+        ];
       }
       const sorted = [...effectivePlayers].sort((a, b) =>
         a.is_starter === b.is_starter ? a.bench_order - b.bench_order : a.is_starter ? -1 : 1
@@ -1688,7 +1756,8 @@
           const nextFix = (p.next_3_fdr && p.next_3_fdr[0]) ? p.next_3_fdr[0] : '-';
           const intel = state.squadIntel ? state.squadIntel[String(p.id)] : null;
           const isPen = Array.isArray(p.role_tags) && p.role_tags.includes('头号点球手');
-          const isSell = state.highlightSellIds.has(p.id);
+          const isIn = Boolean(p.is_transferred_in);
+          const isSell = !isIn && state.highlightSellIds.has(p.id);
           const isRecCap =
             state.highlightCaptainName &&
             p.name.toLowerCase() === state.highlightCaptainName.toLowerCase();
@@ -1696,12 +1765,14 @@
             'p-card',
             p.status !== 'a' ? 'injured' : '',
             intel ? 'has-intel' : '',
-            isSell ? 'hl-sell' : (isRecCap ? 'hl-cap' : ''),
+            isIn ? 'hl-in' : (isSell ? 'hl-sell' : (isRecCap ? 'hl-cap' : '')),
           ].filter(Boolean).join(' ');
 
-          const ribbon = isSell
-            ? '<div class="p-ribbon sell">建议转出</div>'
-            : (isRecCap ? '<div class="p-ribbon rec-c">推荐队长</div>' : '');
+          const ribbon = isIn
+            ? `<div class="p-ribbon rec-in">${isRecCap ? '转入·队长' : '建议转入'}</div>`
+            : (isSell
+              ? '<div class="p-ribbon sell">建议转出</div>'
+              : (isRecCap ? '<div class="p-ribbon rec-c">推荐队长</div>' : ''));
 
           const capDot = p.is_captain
             ? '<div class="p-cap-dot" title="当前队长">C</div>'
@@ -1711,8 +1782,16 @@
             ? `<div class="p-intel-dot ${escapeHtml(intel.risk_level || 'medium')}" title="点击查看赛前情报：${escapeHtml(intel.summary_zh)}">${intel.risk_level === 'low' ? 'i' : '!'}</div>`
             : '';
 
+          const metaText = isIn
+            ? `£${p.selling_price.toFixed(1)}m${p.expected_pts !== null ? ` · 预期${p.expected_pts.toFixed(1)}` : ''}`
+            : `£${p.selling_price.toFixed(1)}m${p.price_is_estimated ? '<span style="color:#fbbf24;">*</span>' : ''} · 状态${p.form}`;
+
+          const fixtureHtml = isIn && nextFix === '-'
+            ? '<span class="fdr-pill fdr-2">新援首发</span>'
+            : fdrPillHtml(nextFix);
+
           const tipParts = [
-            `${p.name} · 近况 ${p.form}`,
+            isIn ? `${p.name} · 建议转入新援` : `${p.name} · 近况 ${p.form}`,
             isPen ? '头号点球手' : '',
             p.xgi_per_90 ? `xGI/90: ${p.xgi_per_90}` : '',
             p.news || '',
@@ -1726,8 +1805,8 @@
               ${capDot}
               <div class="p-jersey ${p.pos === 'GKP' ? 'gkp' : ''}">${escapeHtml(p.team)}</div>
               <div class="p-name">${escapeHtml(p.name)}${isPen ? ' <span style="color:#7dd3fc; font-size:10px;" title="头号点球手">点</span>' : ''}</div>
-              <div class="p-meta">£${p.selling_price.toFixed(1)}m${p.price_is_estimated ? '<span style="color:#fbbf24;">*</span>' : ''} · 状态${p.form}</div>
-              <div>${fdrPillHtml(nextFix)}</div>
+              <div class="p-meta">${metaText}</div>
+              <div>${fixtureHtml}</div>
             </div>`;
         };
 
@@ -1765,12 +1844,12 @@
                 ${p.is_vice_captain ? '<span class="badge">VC</span>' : ''}
                 ${isPen ? '<span class="badge pen">点球手</span>' : ''}
                 ${intel ? `<span class="badge intel-${escapeHtml(intel.risk_level || 'medium')}" onclick="showIntelDetail(${p.id})" title="${escapeHtml(intel.summary_zh)}">⚠️ 情报</span>` : ''}
-                ${isSell ? '<span class="badge sell-tag">转出</span>' : ''}
+                ${p.is_transferred_in ? '<span class="badge ok">转入</span>' : (isSell ? '<span class="badge sell-tag">转出</span>' : '')}
                 ${isRecCap ? '<span class="badge cap">荐C</span>' : ''}
               </td>
               <td>£${p.selling_price.toFixed(1)}m${p.price_is_estimated ? ' <span class="badge est">估</span>' : ''}</td>
               <td>${statusBadge(p)}</td>
-              <td>${p.form}/${p.ppg}</td>
+              <td>${p.is_transferred_in ? (p.expected_pts !== null ? `预期 ${p.expected_pts.toFixed(1)}` : '-') : `${p.form}/${p.ppg}`}</td>
               <td><div class="fdr-row">${(p.next_3_fdr || []).map(f => fdrPillHtml(f)).join('')}</div></td>
             </tr>`;
         }).join('');
@@ -2033,6 +2112,10 @@
         state.lastRunId = data.run_id;
         syncPitchHighlights(data.recommendation);
         aiMsg.innerHTML = buildDecisionCardHtml(data, false);
+        const decLineup = data.validated_move_detail?.lineup;
+        if (decLineup && Array.isArray(decLineup.starters) && Array.isArray(decLineup.bench)) {
+          previewDecisionLineup(`dec-${data.run_id}`);
+        }
         scrollChatToBottom();
         refreshHistoryOnly();
         return true;
@@ -2047,6 +2130,21 @@
       const detail = data.validated_move_detail || {};
       const outPlayers = detail.out_players || [];
       const inPlayers = detail.in_players || [];
+      const decLineup = detail.lineup;
+      let lineupStripHtml = '';
+      if (decLineup && Array.isArray(decLineup.starters) && Array.isArray(decLineup.bench)) {
+        const decKey = `dec-${runId}`;
+        state.qaPayloads[decKey] = { lineup: decLineup, inPlayers };
+        const benchOrderText = decLineup.bench.map(p => escapeHtml(p.name)).join(' → ');
+        lineupStripHtml = `
+          <div class="lineup-strip">
+            <div>
+              <strong style="color:#6ee7b7;">⚽ 配套最佳排阵（${escapeHtml(decLineup.formation || '-')}）</strong>
+              <span class="muted" style="margin-left:6px;">替补顺位：${benchOrderText}</span>
+            </div>
+            <button class="ghost" style="padding:4px 10px; font-size:12px;" onclick="previewDecisionLineup('${decKey}')">在左侧预览此阵容</button>
+          </div>`;
+      }
 
       let transferBarHtml = '';
       if (outPlayers.length && inPlayers.length) {
@@ -2144,6 +2242,7 @@
               <div class="kpi-v">${escapeHtml(pm.captain_name)} / ${escapeHtml(pm.vice_captain_name)}</div>
             </div>
           </div>
+          ${lineupStripHtml}
 
           <p class="reason-text">${escapeHtml(pm.reason_summary)}</p>
 
