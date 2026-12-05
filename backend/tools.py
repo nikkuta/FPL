@@ -602,11 +602,17 @@ class FPLToolbox:
         new_score = float(best_lineup["expected_pts_with_captain"])
         net_pts_gain = round((new_score - hit_points) - base_score, 2)
 
-        ft_threshold = FT_THRESHOLD_DEFAULT if ft < 5 else 0.0
+        if transfers_count > 0:
+            free_transfers_used = min(transfers_count, ft)
+            effective_ft_cost_count = max(0, free_transfers_used - (1 if ft == 5 else 0))
+            ft_threshold = round(effective_ft_cost_count * FT_THRESHOLD_DEFAULT, 1)
+        else:
+            ft_threshold = FT_THRESHOLD_DEFAULT if ft < 5 else 0.0
         advice_note = ""
         if transfers_count > 0 and net_pts_gain < ft_threshold:
             advice_note = (
-                f"提示：纯净净收益 {net_pts_gain:+.2f} 分低于参考门槛 {ft_threshold:.1f} 分，"
+                f"提示：纯净净收益 {net_pts_gain:+.2f} 分低于参考门槛 {ft_threshold:.1f} 分"
+                f"（消耗 {min(transfers_count, ft)} 个 FT），"
                 "除非清理伤员或应对赛程拐点，否则可优先考虑保留 FT 不动。"
             )
 

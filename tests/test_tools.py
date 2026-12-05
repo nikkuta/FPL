@@ -208,3 +208,36 @@ def test_role_tags_and_xgi_exposed_without_altering_expected_pts() -> None:
     assert saka_starter["role_tags"] == ["头号点球手"]
     assert saka_starter["xgi_per_90"] == 0.85
 
+
+def test_ft_threshold_scales_per_free_transfer_used() -> None:
+    # FT=2: transfer_1 -> 2.0, transfer_2 -> 4.0
+    b2 = load_demo_snapshot()
+    b2.snapshot.free_transfers = 2
+    b2.snapshot.bank = 10.0
+    tb2 = FPLToolbox(b2)
+    r1 = tb2.simulate_and_validate_move("transfer_1", [12], [16])
+    r2 = tb2.simulate_and_validate_move("transfer_2", [12, 14], [16, 17])
+    assert r1["valid"] is True and r1["ft_threshold_pts"] == 2.0
+    assert r2["valid"] is True and r2["ft_threshold_pts"] == 4.0
+
+    # FT=1: transfer_2 uses 1 FT + 4 hit points -> ft_threshold_pts == 2.0 (no double counting)
+    b1 = load_demo_snapshot()
+    b1.snapshot.free_transfers = 1
+    b1.snapshot.bank = 10.0
+    tb1 = FPLToolbox(b1)
+    r_hit = tb1.simulate_and_validate_move("transfer_2", [12, 14], [16, 17])
+    assert r_hit["valid"] is True
+    assert r_hit["hit_points"] == 4
+    assert r_hit["ft_threshold_pts"] == 2.0
+
+    # FT=5 (capped): 1st FT is free (0.0), 2nd FT costs 2.0
+    b5 = load_demo_snapshot()
+    b5.snapshot.free_transfers = 5
+    b5.snapshot.bank = 10.0
+    tb5 = FPLToolbox(b5)
+    r5_1 = tb5.simulate_and_validate_move("transfer_1", [12], [16])
+    r5_2 = tb5.simulate_and_validate_move("transfer_2", [12, 14], [16, 17])
+    assert r5_1["valid"] is True and r5_1["ft_threshold_pts"] == 0.0
+    assert r5_2["valid"] is True and r5_2["ft_threshold_pts"] == 2.0
+
+
