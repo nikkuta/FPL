@@ -1260,6 +1260,7 @@
       snapshot: null,
       squadView: 'pitch',
       lastRunId: null,
+      lastDecisionSig: null,
       highlightSellIds: new Set(),
       highlightCaptainName: '',
       previewLineup: null,
@@ -1435,6 +1436,7 @@
         state.teamId = data.snapshot.team_id;
         teamInputEl.value = String(data.snapshot.team_id);
         state.lastRunId = null;
+        state.lastDecisionSig = null;
         state.highlightSellIds = new Set();
         state.highlightCaptainName = '';
         state.previewLineup = null;
@@ -1918,6 +1920,7 @@
       const stream = document.getElementById('chatStream');
       if (stream.querySelector('.empty-state')) stream.innerHTML = '';
       state.lastRunId = null;
+      state.lastDecisionSig = null;
       executeAgentTurn({
         userPrompt: '',
         displayPrompt: '请帮我做本周全队体检，对比“不动”与转会方案',
@@ -2109,12 +2112,20 @@
           scrollChatToBottom();
           return true;
         }
-        state.lastRunId = data.run_id;
-        syncPitchHighlights(data.recommendation);
-        aiMsg.innerHTML = buildDecisionCardHtml(data, false);
-        const decLineup = data.validated_move_detail?.lineup;
-        if (decLineup && Array.isArray(decLineup.starters) && Array.isArray(decLineup.bench)) {
-          previewDecisionLineup(`dec-${data.run_id}`);
+        const newSig = decisionSignature(data.recommendation);
+        const isSameAsPrev = Boolean(state.lastDecisionSig && newSig && newSig === state.lastDecisionSig);
+        const isFollowUpChanged = Boolean(state.lastDecisionSig && newSig && newSig !== state.lastDecisionSig);
+        if (isSameAsPrev) {
+          aiMsg.innerHTML = buildCompactFollowUpCardHtml(data);
+        } else {
+          state.lastRunId = data.run_id;
+          state.lastDecisionSig = newSig;
+          syncPitchHighlights(data.recommendation);
+          aiMsg.innerHTML = buildDecisionCardHtml(data, false, isFollowUpChanged);
+          const decLineup = data.validated_move_detail?.lineup;
+          if (decLineup && Array.isArray(decLineup.starters) && Array.isArray(decLineup.bench)) {
+            previewDecisionLineup(`dec-${data.run_id}`);
+          }
         }
         scrollChatToBottom();
         refreshHistoryOnly();
@@ -2123,7 +2134,59 @@
       return false;
     }
 
-    function buildDecisionCardHtml(data, isRestored) {
+    function decisionSignature(rec) {
+      const pm = rec?.primary_move;
+      if (!pm) return '';
+      const outs = [...(pm.out_ids || [])].sort((a, b) => a - b).join(',');
+      const ins = [...(pm.in_ids || [])].sort((a, b) => a - b).join(',');
+      return `${pm.action_type}|${outs}|${ins}|${(pm.captain_name || '').toLowerCase()}`;
+    }
+
+    function buildCompactFollowUpCardHtml(data) {
+      const rec = data.recommendation;
+      const pm = rec.primary_move;
+      const detail = data.validated_move_detail || {};
+      const outPlayers = detail.out_players || [];
+      const inPlayers = detail.in_players || [];
+      const netGain = typeof detail.net_pts_gain === 'number' ? detail.net_pts_gain : null;
+      let moveSummary = actionLabel(pm.action_type);
+      if (outPlayers.length && inPlayers.length) {
+        moveSummary = `${outPlayers.map(p => p.name).join(' + ')} ➔ ${inPlayers.map(p => p.name).join(' + ')}`;
+        if (netGain !== null) moveSummary += `（预期 ${netGain >= 0 ? '+' : ''}${netGain.toFixed(2)} 分）`;
+      }
+      const altsList = rec.alternatives || [];
+      const altsHtml = altsList.length
+        ? `<details class="alts-collapse" style="margin-top:10px;">
+            <summary>查看本次对比的备选方案（${altsList.length} 个）</summary>
+            <div class="alts-section">
+              ${altsList.map(a => `
+                <div class="alt-card">
+                  <div class="alt-head">
+                    <span class="badge">${escapeHtml(actionLabel(a.action_type))}</span>
+                    <span>${escapeHtml(a.summary)}</span>
+                  </div>
+                  <div class="alt-reason">不选原因：${escapeHtml(a.why_not_primary)}</div>
+                </div>`).join('')}
+            </div>
+          </details>`
+        : '';
+
+      return `
+        <div class="qa-card">
+          <div class="qa-head">
+            <span class="badge ok">追问核算 · 维持原主推</span>
+            <span class="muted">已重新校验规则与净收益</span>
+          </div>
+          <div style="font-weight:700; font-size:15px; margin:6px 0 8px;">${escapeHtml(pm.headline)}</div>
+          <p class="reason-text" style="margin:0 0 10px;">${escapeHtml(pm.reason_summary)}</p>
+          <div class="muted" style="font-size:12px; padding-top:8px; border-top:1px solid rgba(148,163,184,0.16);">
+            维持上方主推：${escapeHtml(moveSummary)} · 队长 ${escapeHtml(pm.captain_name)} / 副队长 ${escapeHtml(pm.vice_captain_name)}
+          </div>
+          ${altsHtml}
+        </div>`;
+    }
+
+    function buildDecisionCardHtml(data, isRestored, isFollowUpChanged = false) {
       const rec = data.recommendation;
       const pm = rec.primary_move;
       const runId = data.run_id;
@@ -2192,7 +2255,9 @@
 
       const restoredTag = isRestored
         ? '<span class="badge">已恢复本轮最新建议</span>'
-        : '<span class="muted">规则与财务已核验</span>';
+        : (isFollowUpChanged
+          ? '<span class="badge ok">已按追问重算</span>'
+          : '<span class="muted">规则与财务已核验</span>');
 
       const curAction = data.user_action || 'pending';
       const curStatus = curAction !== 'pending'
