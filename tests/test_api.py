@@ -485,5 +485,82 @@ def test_v2_intel_snapshot_refresh_and_agent_injection(tmp_path: Path) -> None:
     assert any("Sky Sports" in p and "Saka" in p for p in baseline["pain_points"])
 
 
+def test_v21_api_chat_explain_with_ledger_and_no_db_write(tmp_path: Path) -> None:
+    from backend.agent import AgentOutputPayload, AgentRunResult, PrimaryMove
+
+    db = SQLiteStorage(tmp_path / "chat_explain.db")
+    bundle = load_demo_snapshot()
+    prev_rec = AgentOutputPayload(
+        status="ok",
+        diagnosis=["阵容整体健康"],
+        primary_move=PrimaryMove(
+            action_type="hold",
+            out_ids=[],
+            in_ids=[],
+            new_bank=1.5,
+            remaining_ft=2,
+            hit_points=0,
+            captain_name="Salah",
+            vice_captain_name="Haaland",
+            headline="本周建议完全不动",
+            reason_summary="净收益未达 2.0 分门槛。",
+        ),
+    )
+    prev_res = AgentRunResult(
+        status="ok",
+        recommendation=prev_rec,
+        validated_move_detail={"action_type": "hold", "net_pts_gain": 0.0},
+    )
+    db.save_decision_run("run-prev-1", bundle.snapshot, prev_res)
+
+    captured_prompts: list[str] = []
+
+    class CapturingChatLLM:
+        async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
+            captured_prompts.append(messages[-1]["content"])
+            return LLMResponse(
+                content="维持不动是因为换人净收益未达 2.0 分门槛，留着 2 个 FT 更灵活。",
+                tool_calls=[],
+            )
+
+    async def fake_fetch(*a, **kw):
+        return bundle
+
+    app = create_app(
+        storage=db,
+        snapshot_fetcher=fake_fetch,
+        llm_client_factory=lambda: CapturingChatLLM(),
+        enable_auto_intel=False,
+    )
+    client = TestClient(app)
+    client.post("/api/snapshot", json={"team_id_or_url": "", "demo": True})
+
+    ev_ce = _parse_sse(
+        client.post(
+            "/api/agent/run",
+            json={
+                "team_id": 999001,
+                "demo": True,
+                "user_constraints": "为什么不换掉边缘球员？",
+                "previous_run_id": "run-prev-1",
+                "intent_hint": "chat_explain",
+                "chat_history": [
+                    {"role": "user", "content": "先体检一下"},
+                    {"role": "assistant", "content": "本周建议完全不动"},
+                ],
+            },
+        ).text
+    )
+    assert ev_ce[-1][0] == "final"
+    assert ev_ce[-1][1]["mode"] == "chat_explain"
+    assert "2.0 分门槛" in ev_ce[-1][1]["reply"]
+    assert len(captured_prompts) == 1
+    assert "本周建议完全不动" in captured_prompts[0]
+    assert "先体检一下" in captured_prompts[0]
+    # chat_explain must NOT write a new decision_runs row
+    assert len(db.list_decision_runs(999001)) == 1
+
+
+
 
 

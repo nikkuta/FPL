@@ -21,7 +21,9 @@ SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前
 
 必须严格遵守以下铁律：
 1. **开局先体检**：推理开始时先调用 `evaluate_hold_baseline` 了解当前阵容痛点、“原封不动”与“不买人仅调阵”的基准分，以及 FT 出手门槛。
-2. **“不动”是一等公民**：参考每消耗 1 个 FT 约 `2.0 分` 的出手门槛（单换门槛 `2.0 分`，消耗 `2 FT` 的双换门槛 `4.0 分`；当 `FT=5` 已满上限时首笔门槛为 `0`）。如果转会纯净净收益低于门槛且无紧急伤停，应坦诚推荐 `hold`（完全不动）或 `lineup_only`（不买人仅调首发/队长），绝不为了显得有用而强行折腾。相反，当队内有 ≥2 名主力/首发确定伤停且可用替补不足时，务必额外调用一次 `simulate_and_validate_move(action_type="transfer_2")` 对比扣 `-4` 罚分后的净收益；若双换净收益显著高于单换（如高出 `≥2.0` 分），优先推荐双换救火并诚实标明 `hit_points=4`。
+2. **“不动”是一等公民（含反迎合铁律）**：参考每消耗 1 个 FT 约 `2.0 分` 的出手门槛（单换门槛 `2.0 分`，消耗 `2 FT` 的双换门槛 `4.0 分`；当 `FT=5` 已满上限时首笔门槛为 `0`）。如果转会纯净净收益低于门槛且无紧急伤停，应坦诚推荐 `hold`（完全不动）或 `lineup_only`（不买人仅调首发/队长），绝不为了显得有用而强行折腾。
+   - **反迎合铁律**：必须严格区分「质疑求解释」（如“为什么还留着某球员？”“不卖他不会亏吗？”）与「用户明确下达的强制覆盖指令」（如“不管门槛，必须卖掉 X”）。面对单纯质疑时，若可用转会净收益未达 FT 门槛，**必须顶住压力维持原判**并客观解释原因；仅当用户明确下达强制换人指令时，才执行换人并在 `reason_summary` 中诚实说明“已按你的强制要求执行，但该转会预期净收益未达常规门槛”。
+   - 相反，当队内有 ≥2 名主力/首发确定伤停且可用替补不足时，务必额外调用一次 `simulate_and_validate_move(action_type="transfer_2")` 对比扣 `-4` 罚分后的净收益；若双换净收益显著高于单换（如高出 `≥2.0` 分），优先推荐双换救火并诚实标明 `hit_points=4`。
 3. **严禁心算与重复加分**：所有身价、预算、扣分、赛程必须以工具返回为准；官方 `form` 与 `ppg` **已包含历史 DefCon(+2) 防守贡献分**，`defensive_contribution` 仅用于评估未来保底倾向，切勿在参考分之上重复加分。同时，比较相近预期分的队长或转会人选时，应综合参考工具返回的 `role_tags`（如头号点球手/主罚角球）与 `xgi_per_90`（每 90 分钟进攻期望上限），切勿只机械比较单一预期分。
 4. **必须过硬规则校验**：任何你准备推荐为主推的方案（含 `hold` / `lineup_only` / `transfer_1` / `transfer_2`），**必须**在本次对话中实际调用过 `simulate_and_validate_move` 且返回 `valid=true`。若工具报错（如超预算、同队超 3 人），请读取报错原因调整方案并重试。
 5. **新闻、赛前情报与 What-if 约束处理**：
@@ -65,8 +67,13 @@ SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前
 # Output & Trace Schemas
 # ---------------------------------------------------------------------------
 
-IntentMode = Literal["oos", "fast_qa", "decision"]
-IntentHint = Literal["auto", "fast_qa", "decision"]
+IntentMode = Literal["oos", "fast_qa", "chat_explain", "decision"]
+IntentHint = Literal["auto", "fast_qa", "chat_explain", "decision"]
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
 
 
 class PrimaryMove(BaseModel):
@@ -131,6 +138,7 @@ class AgentRunResult(BaseModel):
     recommendation: AgentOutputPayload | None = None
     validated_move_detail: dict[str, Any] | None = None
     fast_qa: FastQAPayload | None = None
+    chat_reply: str | None = None
     oos_reply: str | None = None
     reasoning_trace: list[TraceStep] = Field(default_factory=list)
     error_message: str | None = None
@@ -262,12 +270,83 @@ def _format_squad_intel_section(
     return "\n".join(lines)
 
 
+def sanitize_chat_history(
+    chat_history: list[ChatTurn] | list[dict[str, Any]] | None,
+    *,
+    max_turns: int = 5,
+    max_chars: int = 400,
+) -> list[ChatTurn]:
+    """Deterministic short-term memory guard: keep at most last `max_turns` user/assistant pairs."""
+    if not chat_history:
+        return []
+    cleaned: list[ChatTurn] = []
+    for item in chat_history:
+        if isinstance(item, ChatTurn):
+            role = item.role
+            content = item.content
+        elif isinstance(item, dict):
+            role = item.get("role")
+            content = item.get("content")
+        else:
+            continue
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        text = content.strip()
+        if not text:
+            continue
+        if len(text) > max_chars:
+            text = text[:max_chars].rstrip() + "…"
+        cleaned.append(ChatTurn(role=role, content=text))
+    max_messages = max(1, max_turns) * 2
+    return cleaned[-max_messages:]
+
+
+def _format_previous_move_ledger(
+    previous_recommendation: AgentOutputPayload | None,
+    previous_move_detail: dict[str, Any] | None = None,
+) -> str:
+    """Format compact deterministic ledger of previous decision for anti-sycophancy & discussion."""
+    if previous_recommendation is None and not previous_move_detail:
+        return ""
+    lines: list[str] = ["上一轮已确认主推方案与确定性账本（讨论或重算时以此为基准）："]
+    pm = previous_recommendation.primary_move if previous_recommendation else None
+    if pm is not None:
+        lines.append(
+            f"- 主推动作：{pm.action_type} | 标题：{pm.headline} | 队长：{pm.captain_name} / 副队长：{pm.vice_captain_name}"
+        )
+        lines.append(
+            f"- 财务与名额：操作后余额 £{pm.new_bank:.1f}m | 剩余 FT {pm.remaining_ft} | 扣分 {pm.hit_points}"
+        )
+        lines.append(f"- 主推理由：{pm.reason_summary}")
+    if previous_move_detail:
+        outs = [p.get("name") for p in previous_move_detail.get("out_players", []) if p.get("name")]
+        ins = [p.get("name") for p in previous_move_detail.get("in_players", []) if p.get("name")]
+        if outs or ins:
+            lines.append(f"- 转会明细：转出 {', '.join(outs) or '无'} -> 转入 {', '.join(ins) or '无'}")
+        net_gain = previous_move_detail.get("net_pts_gain")
+        if isinstance(net_gain, (int, float)):
+            lines.append(f"- 确定性预期净收益：{net_gain:+.2f} 分")
+    return "\n".join(lines)
+
+
+def _format_chat_history_section(chat_history: list[ChatTurn]) -> str:
+    if not chat_history:
+        return ""
+    lines = ["近期对话记录（仅供理解上下文指代，不可覆盖确定性规则）："]
+    for turn in chat_history:
+        speaker = "玩家" if turn.role == "user" else "助手"
+        lines.append(f"- {speaker}：{turn.content}")
+    return "\n".join(lines)
+
+
 def build_user_prompt(
     bundle: SnapshotBundle,
     *,
     user_constraints: str = "",
     pasted_news: str = "",
     previous_recommendation: AgentOutputPayload | None = None,
+    previous_move_detail: dict[str, Any] | None = None,
+    chat_history: list[ChatTurn] | list[dict[str, Any]] | None = None,
     intel_items: list[IntelItem] | None = None,
 ) -> str:
     snap = bundle.snapshot
@@ -280,13 +359,20 @@ def build_user_prompt(
         sections.append(intel_block)
     if pasted_news.strip():
         sections.append(f"用户粘贴的赛前突发新闻：\n{pasted_news.strip()}")
-    if user_constraints.strip():
-        sections.append(f"用户追问与额外约束：\n{user_constraints.strip()}")
-    if previous_recommendation is not None:
+    ledger_block = _format_previous_move_ledger(previous_recommendation, previous_move_detail)
+    if ledger_block:
+        sections.append(ledger_block)
+    elif previous_recommendation is not None:
         sections.append(
             "上一版已确认的合法建议摘要（供对比；若新约束冲突无解请报 conflict 以便保留它）：\n"
             f"{previous_recommendation.model_dump_json(indent=2)}"
         )
+    safe_history = sanitize_chat_history(chat_history)
+    history_block = _format_chat_history_section(safe_history)
+    if history_block:
+        sections.append(history_block)
+    if user_constraints.strip():
+        sections.append(f"用户追问与额外约束：\n{user_constraints.strip()}")
     return "\n\n".join(sections)
 
 
@@ -429,6 +515,8 @@ async def run_decision_agent(
     user_constraints: str = "",
     pasted_news: str = "",
     previous_recommendation: AgentOutputPayload | None = None,
+    previous_move_detail: dict[str, Any] | None = None,
+    chat_history: list[ChatTurn] | list[dict[str, Any]] | None = None,
     intel_items: list[IntelItem] | None = None,
     on_event: EventCallback | None = None,
 ) -> AgentRunResult:
@@ -454,6 +542,8 @@ async def run_decision_agent(
                 user_constraints=user_constraints,
                 pasted_news=pasted_news,
                 previous_recommendation=previous_recommendation,
+                previous_move_detail=previous_move_detail,
+                chat_history=chat_history,
                 intel_items=intel_items,
             ),
         },
@@ -636,13 +726,21 @@ OOS_OUT_OF_SCOPE_REPLY = (
     "如果你想查某位英超球员、排本周首发或评估转会方案，随时告诉我！"
 )
 
-ROUTER_SYSTEM_PROMPT = """你是 FPL 决策台的意图分类器。请根据用户输入判断它属于以下哪一类，并只输出纯 JSON：
-{"intent": "oos" | "fast_qa" | "decision"}
+ROUTER_SYSTEM_PROMPT = """你是 FPL 决策台的意图分类器。请根据用户输入及上下文状态，判断它属于以下哪一类，并只输出纯 JSON：
+{"intent": "oos" | "fast_qa" | "chat_explain" | "decision"}
 
-分类标准（核心分界线：是否涉及改变现有 15 人名单 / 动钱 / 动免费转会名额）：
+分类标准：
 1. "oos"：与英超 FPL 无关的闲聊、写文案/代码、天气、其他运动、无意义字符。
-2. "fast_qa"：现有 15 人不变的只读问答——问谁当队长、排当前首发与替补顺位、查询/对比某个球员近况与赛程（明确说“不买人”也算此类）。
-3. "decision"：涉及买人、卖人、换人、转会预算、-4 扣分、伤停替换应对、评估本周“不动还是转会”值不值，或边界模糊的足球问题（宁可保守选 decision）。"""
+2. "fast_qa"：不涉及换人买人的独立只读查询——问谁当队长、排当前首发与替补顺位、查询/对比某个球员近况与赛程。
+3. "chat_explain"（仅当已有本轮主推决策卡时可用）：针对上一轮建议的质疑、追问为什么、讨论利弊（**未下达改方案或指定买入某人的指令**），例如：
+   - “为什么留着 Barry 和 Silva？”
+   - “他下轮踢强队不会亏吗？”
+   - “刚才那个备选方案差多少分？”
+   - “确定这轮不动最稳吗？”
+4. "decision"：全队体检、明确要求换人/加约束/覆盖门槛、**点名具体要买谁或卖A买B对比**、粘贴突发伤病信息，或边界模糊的足球问题（宁严勿松，拿不准一律选 decision）：
+   - “别管门槛，帮我把 Barry 换掉”
+   - “帮我算一下卖 Barry 买 Cunha 值不值”
+   - “如果我愿意扣 4 分双换呢？”"""
 
 FAST_QA_SYSTEM_PROMPT = """你是 **One Move** 的 FPL 轻量问答助手（只读模式）。
 严格遵守以下 6 条规则：
@@ -669,10 +767,13 @@ async def classify_intent(
     user_text: str,
     *,
     intent_hint: IntentHint = "auto",
+    has_previous_decision: bool = False,
     llm_client: LLMClient | None = None,
 ) -> tuple[IntentMode, str, bool]:
-    """Return (mode, reason, is_greeting) using 2-tier hybrid routing."""
-    if intent_hint in ("fast_qa", "decision"):
+    """Return (mode, reason, is_greeting) using 2-tier hybrid 4-way routing."""
+    if intent_hint in ("fast_qa", "chat_explain", "decision"):
+        if intent_hint == "chat_explain" and not has_previous_decision:
+            return "fast_qa", "尚无主推决策卡，降级轻问答", False
         return intent_hint, "快捷指令直达", False
 
     cleaned = user_text.strip()
@@ -685,18 +786,24 @@ async def classify_intent(
     if llm_client is None:
         return "decision", "未提供分类器，保守进入重决策轨", False
 
+    router_input = (
+        f"[当前是否已有本轮主推决策卡: {'是' if has_previous_decision else '否'}]\n"
+        f"用户输入：{cleaned}"
+    )
     try:
         resp = await llm_client.complete(
             [
                 {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
-                {"role": "user", "content": cleaned},
+                {"role": "user", "content": router_input},
             ],
             [],
         )
         raw = _extract_json_text(resp.content or "")
         parsed = json.loads(raw)
         intent = parsed.get("intent") if isinstance(parsed, dict) else None
-        if intent in ("oos", "fast_qa", "decision"):
+        if intent == "chat_explain" and not has_previous_decision:
+            return "fast_qa", "首轮尚无主推决策卡，降级轻问答", False
+        if intent in ("oos", "fast_qa", "chat_explain", "decision"):
             return intent, "轻分类识别", False
     except Exception:
         pass
@@ -870,19 +977,198 @@ async def run_fast_qa(
     return AgentRunResult(status="error", mode="fast_qa", reasoning_trace=trace, error_message=err_msg)
 
 
+MAX_CHAT_EXPLAIN_STEPS = 2
+
+CHAT_EXPLAIN_ALLOWED_TOOLS = frozenset(
+    {"get_player_detail", "evaluate_hold_baseline"}
+)
+
+CHAT_EXPLAIN_TOOLS_SCHEMA: list[dict[str, Any]] = [
+    t for t in OPENAI_TOOLS_SCHEMA if t.get("function", {}).get("name") in CHAT_EXPLAIN_ALLOWED_TOOLS
+]
+
+CHAT_EXPLAIN_SYSTEM_PROMPT = """你是 **One Move** 的 FPL 赛前教练兼决策顾问（自然讨论模式）。
+玩家正在针对本轮已经生成的“主推建议”向你提问、质疑或讨论利弊。请严格遵守以下规则：
+1. **坚守反迎合底线（不改主推卡）**：你当前处于只读讨论轨，**严禁推翻或口头篡改上一轮主推结论**，也**严禁编造未经校验的转会方案**。如果确定性账本显示换人净收益未达 FT 门槛（每消耗 1 FT 需 `≥ 2.0 分`，双换 `≥ 4.0 分`），要客观、有理有据地向玩家解释为什么坚持原判。
+2. **引导明确覆盖指令**：如果玩家真的想不管门槛强行换人，或想正式测算一笔新买卖，礼貌提示他：“如确认要正式调整，请直接告诉我‘把 X 换成 Y’或‘不管门槛把 X 换掉’，我马上为你核算预算和净收益并更新决策卡。”
+3. **按需只读查数（最多 2 步）**：若玩家追问具体球员近况、伤病或未来赛程，可调用 `get_player_detail` 或 `evaluate_hold_baseline` 查真实数据回答，严禁靠猜。
+4. **自然人话 + 统一英文简称**：直接用自然、有足球味、简洁（2～4 句）的中文分段回复即可，**不要输出 JSON，也不要使用工具函数名/字段名等代码术语**；球员名统一使用官方英文简称（如 `Haaland`、`Barry`、`Silva`）。"""
+
+
+async def run_chat_explain(
+    bundle: SnapshotBundle,
+    *,
+    llm_client: LLMClient | None = None,
+    user_query: str,
+    previous_recommendation: AgentOutputPayload | None = None,
+    previous_move_detail: dict[str, Any] | None = None,
+    chat_history: list[ChatTurn] | list[dict[str, Any]] | None = None,
+    intel_items: list[IntelItem] | None = None,
+    on_event: EventCallback | None = None,
+) -> AgentRunResult:
+    """Bounded read-only natural discussion path (no transfer tools, no DB write)."""
+    trace: list[TraceStep] = []
+    try:
+        if llm_client is not None:
+            client: LLMClient = llm_client
+        else:
+            chat_model = os.getenv("CHAT_EXPLAIN_MODEL", "deepseek-chat")
+            client = OpenAICompatibleClient(model=chat_model, timeout_seconds=20.0, max_retries=1)
+    except LLMClientError as exc:
+        err_step = TraceStep(step=0, event_type="error", message=exc.message)
+        trace.append(err_step)
+        await _emit(on_event, err_step)
+        return AgentRunResult(status="error", mode="chat_explain", reasoning_trace=trace, error_message=exc.message)
+
+    intel_by_id = {item.player_id: item for item in (intel_items or [])}
+    toolbox = FPLToolbox(bundle, intel_by_player_id=intel_by_id)
+    snap = bundle.snapshot
+
+    user_parts = [
+        f"当前球队第 {snap.gw} 轮（GW{snap.gw}）关键概况：银行 £{snap.bank:.1f}m，可用 FT {snap.free_transfers} 次。",
+    ]
+    ledger = _format_previous_move_ledger(previous_recommendation, previous_move_detail)
+    if ledger:
+        user_parts.append(ledger)
+    intel_block = _format_squad_intel_section(bundle, intel_items)
+    if intel_block:
+        user_parts.append(intel_block)
+    safe_history = sanitize_chat_history(chat_history)
+    history_block = _format_chat_history_section(safe_history)
+    if history_block:
+        user_parts.append(history_block)
+    user_parts.append(f"玩家当前提问：{user_query.strip()}")
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": CHAT_EXPLAIN_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(user_parts)},
+    ]
+
+    explain_labels = {
+        "get_player_detail": "正在核实球员近况与赛程数据…",
+        "evaluate_hold_baseline": "正在核对当前阵容基准分差…",
+    }
+
+    last_reply = ""
+    for step_idx in range(1, MAX_CHAT_EXPLAIN_STEPS + 1):
+        think_step = TraceStep(
+            step=step_idx,
+            event_type="thinking",
+            message="正在结合上一轮账本整理回答…",
+        )
+        trace.append(think_step)
+        await _emit(on_event, think_step)
+
+        try:
+            response = await client.complete(messages, CHAT_EXPLAIN_TOOLS_SCHEMA)
+        except LLMClientError as exc:
+            err_step = TraceStep(step=step_idx, event_type="error", message=exc.message)
+            trace.append(err_step)
+            await _emit(on_event, err_step)
+            return AgentRunResult(status="error", mode="chat_explain", reasoning_trace=trace, error_message=exc.message)
+
+        if response.tool_calls:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": response.content or "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                            },
+                        }
+                        for tc in response.tool_calls
+                    ],
+                }
+            )
+            for tc in response.tool_calls:
+                call_step = TraceStep(
+                    step=step_idx,
+                    event_type="tool_call",
+                    message=explain_labels.get(tc.name, f"正在核实 {tc.name}…"),
+                    tool_name=tc.name,
+                    arguments=tc.arguments,
+                )
+                trace.append(call_step)
+                await _emit(on_event, call_step)
+
+                if tc.name not in CHAT_EXPLAIN_ALLOWED_TOOLS:
+                    tool_result: dict[str, Any] = {
+                        "ok": False,
+                        "error": "讨论解释轨不支持转会搜索或修改方案，请仅基于现有数据回答。",
+                    }
+                else:
+                    tool_result = toolbox.execute(tc.name, tc.arguments)
+
+                res_step = TraceStep(
+                    step=step_idx,
+                    event_type="tool_result",
+                    message=f"已核实 {tc.name}",
+                    tool_name=tc.name,
+                )
+                trace.append(res_step)
+                await _emit(on_event, res_step)
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(tool_result, ensure_ascii=False),
+                    }
+                )
+            continue
+
+        reply = (response.content or "").strip()
+        if reply:
+            last_reply = reply
+            final_step = TraceStep(step=step_idx, event_type="final", message="已完成讨论回复。")
+            trace.append(final_step)
+            await _emit(on_event, final_step)
+            return AgentRunResult(
+                status="ok",
+                mode="chat_explain",
+                chat_reply=reply,
+                reasoning_trace=trace,
+            )
+
+    if last_reply:
+        return AgentRunResult(status="ok", mode="chat_explain", chat_reply=last_reply, reasoning_trace=trace)
+
+    # Graceful fallback after tool calls if model didn't produce final text within 2 steps
+    pm = previous_recommendation.primary_move if previous_recommendation else None
+    fallback_text = (
+        f"当前仍建议维持原主推「{pm.headline}」（{pm.reason_summary}）。"
+        "如你希望突破门槛强制换人，请直接告诉我“把 X 换成 Y”，我马上为你正式核算。"
+        if pm
+        else "如你希望针对具体球员做正式转会核算，请直接告诉我“把 X 换成 Y”。"
+    )
+    final_step = TraceStep(step=MAX_CHAT_EXPLAIN_STEPS, event_type="final", message="已完成讨论回复。")
+    trace.append(final_step)
+    await _emit(on_event, final_step)
+    return AgentRunResult(status="ok", mode="chat_explain", chat_reply=fallback_text, reasoning_trace=trace)
+
+
 async def run_routed_agent(
     bundle: SnapshotBundle,
     *,
     llm_client: LLMClient | None = None,
     router_client: LLMClient | None = None,
+    chat_client: LLMClient | None = None,
     user_constraints: str = "",
     pasted_news: str = "",
     intent_hint: IntentHint = "auto",
     previous_recommendation: AgentOutputPayload | None = None,
+    previous_move_detail: dict[str, Any] | None = None,
+    chat_history: list[ChatTurn] | list[dict[str, Any]] | None = None,
     intel_items: list[IntelItem] | None = None,
     on_event: EventCallback | None = None,
 ) -> AgentRunResult:
-    """V1.5/V2.0 unified entrypoint: 3-way hybrid router -> OOS / Fast QA / Decision."""
+    """V2.1 unified entrypoint: 4-way hybrid router -> OOS / Fast QA / Chat Explain / Decision."""
+    has_prev = previous_recommendation is not None
     if pasted_news.strip():
         mode: IntentMode = "decision"
         is_greeting = False
@@ -898,12 +1184,16 @@ async def run_routed_agent(
             and not _GREETING_RE.match(user_constraints.strip())
         ):
             try:
-                resolved_router = OpenAICompatibleClient()
+                router_model = os.getenv("ROUTER_MODEL", "deepseek-chat")
+                resolved_router = OpenAICompatibleClient(
+                    model=router_model, timeout_seconds=10.0, max_retries=1
+                )
             except LLMClientError:
                 resolved_router = None
         mode, _, is_greeting = await classify_intent(
             user_constraints,
             intent_hint=intent_hint,
+            has_previous_decision=has_prev,
             llm_client=resolved_router,
         )
 
@@ -927,12 +1217,26 @@ async def run_routed_agent(
             on_event=on_event,
         )
 
+    if mode == "chat_explain":
+        return await run_chat_explain(
+            bundle,
+            llm_client=chat_client or llm_client,
+            user_query=user_constraints,
+            previous_recommendation=previous_recommendation,
+            previous_move_detail=previous_move_detail,
+            chat_history=chat_history,
+            intel_items=intel_items,
+            on_event=on_event,
+        )
+
     res = await run_decision_agent(
         bundle,
         llm_client=llm_client,
         user_constraints=user_constraints,
         pasted_news=pasted_news,
         previous_recommendation=previous_recommendation,
+        previous_move_detail=previous_move_detail,
+        chat_history=chat_history,
         intel_items=intel_items,
         on_event=on_event,
     )

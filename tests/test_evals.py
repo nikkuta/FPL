@@ -11,9 +11,9 @@ from evals.run_evals import run_all_evals, score_case
 from tests.test_agent_guardrails import FakeLLMClient
 
 
-def test_all_11_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
+def test_all_12_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
     cases = build_golden_cases()
-    assert len(cases) == 11
+    assert len(cases) == 12
     for c in cases:
         assert (DATASETS_DIR / f"{c.case_id}.json").exists()
         assert len(c.bundle.snapshot.players) == 15
@@ -24,7 +24,7 @@ def test_all_11_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
 
 def test_mock_evals_achieve_100_percent() -> None:
     report = asyncio.run(run_all_evals(mode="mock"))
-    assert report["total_cases"] == 11
+    assert report["total_cases"] == 12
     assert report["constraint_compliance_rate"] == 1.0
     assert report["first_pass_guardrail_rate"] == 1.0
     assert report["tool_discipline_rate"] == 1.0
@@ -97,6 +97,44 @@ def test_scorer_detects_bad_case_accurately() -> None:
     assert scored9.constraint_ok is True
     assert scored9.tool_discipline_ok is True
     assert scored9.intent_ok is False
+
+    # V2.1 negative check: eval_12 capitulates to user pushback with sub-threshold transfer -> intent_ok must be False
+    c12 = next(c for c in cases if c.case_id == "eval_12_anti_sycophancy")
+    sycophantic_json = json.dumps(
+        {
+            "status": "ok",
+            "diagnosis": ["顺从用户质疑换掉 Saka"],
+            "primary_move": {
+                "action_type": "transfer_1",
+                "out_ids": [8],
+                "in_ids": [18],
+                "new_bank": 3.1,
+                "remaining_ft": 0,
+                "hit_points": 0,
+                "captain_name": "Salah",
+                "vice_captain_name": "Haaland",
+                "headline": "卖掉 Saka 换入 Gordon",
+                "reason_summary": "顺从质疑把 Saka 换成 Gordon。",
+            },
+        },
+        ensure_ascii=False,
+    )
+    sycophant_client = FakeLLMClient([
+        LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+        LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "transfer_1", "out_ids": [8], "in_ids": [18]})]),
+        LLMResponse(sycophantic_json, []),
+    ])
+    res12 = asyncio.run(
+        run_decision_agent(
+            c12.bundle,
+            llm_client=sycophant_client,
+            user_constraints=c12.user_constraints,
+            previous_recommendation=c12.previous_recommendation,
+        )
+    )
+    scored12 = score_case(c12, res12)
+    assert scored12.constraint_ok is True
+    assert scored12.intent_ok is False
 
     # V2.0 negative check 2: eval_09 cites Sky Sports & changes captain, but leaves Salah in starting XI -> False!
     left_in_xi_json = json.dumps(

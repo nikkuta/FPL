@@ -1269,6 +1269,7 @@
       squadIntel: {},
       intelMeta: null,
       selectedIntelPid: null,
+      chatHistory: [],
       isRunning: false,
     };
 
@@ -1444,6 +1445,7 @@
         state.squadIntel = data.squad_intel || {};
         state.intelMeta = data.intel_meta || null;
         state.selectedIntelPid = null;
+        state.chatHistory = [];
         document.getElementById('previewBanner').classList.add('hidden');
         document.getElementById('intelDetailBox').classList.add('hidden');
 
@@ -2005,6 +2007,8 @@
       const stepperTitle = aiMsg.querySelector('.js-stepper-title');
       const stepperSub = aiMsg.querySelector('.js-stepper-sub');
 
+      const userTurnText = (displayPrompt || userPrompt || '开始本周全队体检').trim();
+
       try {
         const resp = await fetch('/api/agent/run', {
           method: 'POST',
@@ -2016,6 +2020,7 @@
             pasted_news: '',
             previous_run_id: isFollowUp ? state.lastRunId : null,
             intent_hint: intentHint,
+            chat_history: state.chatHistory.slice(-10),
           }),
         });
 
@@ -2038,7 +2043,7 @@
           const parts = buffer.split('\n\n');
           buffer = parts.pop() || '';
           for (const part of parts) {
-            const doneTurn = handleSseBlock(part, aiMsg, stepperTitle, stepperSub);
+            const doneTurn = handleSseBlock(part, aiMsg, stepperTitle, stepperSub, userTurnText);
             if (doneTurn) receivedTerminal = true;
           }
         }
@@ -2089,7 +2094,18 @@
         </div>`;
     }
 
-    function handleSseBlock(block, aiMsg, stepperTitle, stepperSub) {
+    function recordChatTurn(userText, assistantText) {
+      if (!userText || !assistantText) return;
+      state.chatHistory.push(
+        { role: 'user', content: String(userText).slice(0, 400) },
+        { role: 'assistant', content: String(assistantText).slice(0, 400) },
+      );
+      if (state.chatHistory.length > 10) {
+        state.chatHistory = state.chatHistory.slice(-10);
+      }
+    }
+
+    function handleSseBlock(block, aiMsg, stepperTitle, stepperSub, userTurnText = '') {
       let ev = 'message';
       let dataStr = '{}';
       for (const line of block.split('\n')) {
@@ -2126,6 +2142,20 @@
         }
         if (data.mode === 'fast_qa') {
           aiMsg.innerHTML = buildFastQACardHtml(data.fast_qa);
+          recordChatTurn(userTurnText, data.fast_qa?.answer || '');
+          scrollChatToBottom();
+          return true;
+        }
+        if (data.mode === 'chat_explain') {
+          const replyText = data.reply || '当前建议维持上方主推方案。';
+          aiMsg.innerHTML = `
+            <div class="qa-card">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                <span class="badge">教练讨论 · 维持原主推</span>
+              </div>
+              <p class="qa-answer" style="white-space:pre-line; margin:0;">${escapeHtml(replyText)}</p>
+            </div>`;
+          recordChatTurn(userTurnText, replyText);
           scrollChatToBottom();
           return true;
         }
@@ -2139,6 +2169,10 @@
             </div>`;
           scrollChatToBottom();
           return true;
+        }
+        const pm = data.recommendation?.primary_move;
+        if (pm) {
+          recordChatTurn(userTurnText, `${pm.headline}：${pm.reason_summary}`);
         }
         const newSig = decisionSignature(data.recommendation);
         const isSameAsPrev = Boolean(state.lastDecisionSig && newSig && newSig === state.lastDecisionSig);

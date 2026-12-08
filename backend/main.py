@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from backend.agent import (
     AgentOutputPayload,
+    ChatTurn,
     IntentHint,
     LLMClient,
     LLMClientError,
@@ -131,6 +132,7 @@ class AgentRunRequest(BaseModel):
     pasted_news: str = ""
     previous_run_id: str | None = None
     intent_hint: IntentHint = "auto"
+    chat_history: list[ChatTurn] = Field(default_factory=list)
 
 
 class ConfirmDecisionRequest(BaseModel):
@@ -431,13 +433,16 @@ def create_app(
             _set_cached_bundle(req.team_id, bundle)
 
             prev_rec: AgentOutputPayload | None = None
+            prev_detail: dict[str, Any] | None = None
             if req.previous_run_id:
                 try:
                     prev_run = db.get_decision_run(req.previous_run_id)
                     if prev_run.team_id == req.team_id:
                         prev_rec = prev_run.recommendation
+                        prev_detail = prev_run.validated_move_detail
                 except StorageError:
                     prev_rec = None
+                    prev_detail = None
 
             # 2. Token cost rate-limit guard (recorded only after lock & snapshot succeed)
             client_ip = request.client.host if request.client else "unknown"
@@ -466,6 +471,8 @@ def create_app(
                         pasted_news=req.pasted_news,
                         intent_hint=req.intent_hint,
                         previous_recommendation=prev_rec,
+                        previous_move_detail=prev_detail,
+                        chat_history=req.chat_history,
                         intel_items=cached_intel_items,
                         on_event=on_event,
                     )
@@ -511,6 +518,16 @@ def create_app(
                                 if result.fast_qa
                                 else None
                             ),
+                            "reasoning_trace": [s.model_dump() for s in result.reasoning_trace],
+                        },
+                    )
+                elif result.mode == "chat_explain":
+                    yield _format_sse(
+                        "final",
+                        {
+                            "mode": "chat_explain",
+                            "status": "ok",
+                            "reply": result.chat_reply or "",
                             "reasoning_trace": [s.model_dump() for s in result.reasoning_trace],
                         },
                     )

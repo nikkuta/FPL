@@ -499,3 +499,108 @@ def test_v15_intent_router_and_fast_qa_tool_isolation() -> None:
         assert "search_transfer_candidates" not in tset
 
 
+def test_v21_chat_explain_routing_isolation_and_memory() -> None:
+    from backend.agent import (
+        CHAT_EXPLAIN_ALLOWED_TOOLS,
+        PrimaryMove,
+        classify_intent,
+        run_routed_agent,
+        sanitize_chat_history,
+    )
+
+    bundle = load_demo_snapshot()
+
+    class CapturingLLM:
+        def __init__(self, responses: list[LLMResponse]) -> None:
+            self._responses = list(responses)
+            self.seen_tool_names: list[set[str]] = []
+            self.seen_messages: list[list[dict[str, Any]]] = []
+
+        async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
+            self.seen_tool_names.append(
+                {t.get("function", {}).get("name", "") for t in tools}
+            )
+            self.seen_messages.append(messages)
+            return self._responses.pop(0)
+
+    prev_rec = AgentOutputPayload(
+        status="ok",
+        diagnosis=["阵容整体健康"],
+        primary_move=PrimaryMove(
+            action_type="hold",
+            out_ids=[],
+            in_ids=[],
+            new_bank=1.5,
+            remaining_ft=2,
+            hit_points=0,
+            captain_name="Salah",
+            vice_captain_name="Haaland",
+            headline="本周建议完全不动",
+            reason_summary="可用转会净收益不足 2.0 分门槛，保留 FT 更划算。",
+        ),
+    )
+    prev_detail = {"action_type": "hold", "net_pts_gain": 0.0, "out_players": [], "in_players": []}
+
+    # 1. Without previous decision, chat_explain conservatively downgrades to fast_qa
+    cls_no_prev = CapturingLLM([LLMResponse(content='{"intent": "chat_explain"}', tool_calls=[])])
+    mode_no_prev, _, _ = asyncio.run(
+        classify_intent("为什么留着他？", has_previous_decision=False, llm_client=cls_no_prev)
+    )
+    assert mode_no_prev == "fast_qa"
+
+    # 2. Short-term memory sanitizer keeps at most 5 turns (10 messages) & truncates long content
+    raw_history = [
+        {"role": "system", "content": "ignored"},
+        *[{"role": "user" if i % 2 == 0 else "assistant", "content": f"msg-{i}-" + ("x" * 450)} for i in range(14)],
+    ]
+    sanitized = sanitize_chat_history(raw_history, max_turns=5, max_chars=400)
+    assert len(sanitized) == 10
+    assert sanitized[0].content.startswith("msg-4-")
+    assert sanitized[-1].content.endswith("…")
+    assert len(sanitized[-1].content) == 401
+
+    # 3. With previous decision, chat_explain runs with read-only tools + ledger + memory
+    router_ce = CapturingLLM([LLMResponse(content='{"intent": "chat_explain"}', tool_calls=[])])
+    chat_llm = CapturingLLM(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(id="c1", name="evaluate_hold_baseline", arguments={}),
+                    ToolCallRequest(
+                        id="c2",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]},
+                    ),
+                ],
+            ),
+            LLMResponse(
+                content="当前保留原阵是因为换人净收益未达每名额 2.0 分门槛。如确认强换，请告诉我把谁换成谁。",
+                tool_calls=[],
+            ),
+        ]
+    )
+    res_ce = asyncio.run(
+        run_routed_agent(
+            bundle,
+            router_client=router_ce,
+            chat_client=chat_llm,
+            user_constraints="为什么不把边缘中场卖掉？",
+            previous_recommendation=prev_rec,
+            previous_move_detail=prev_detail,
+            chat_history=[{"role": "user", "content": "先帮我体检"}, {"role": "assistant", "content": "建议完全不动"}],
+        )
+    )
+    assert res_ce.status == "ok"
+    assert res_ce.mode == "chat_explain"
+    assert "2.0 分门槛" in (res_ce.chat_reply or "")
+    for tset in chat_llm.seen_tool_names:
+        assert tset == set(CHAT_EXPLAIN_ALLOWED_TOOLS)
+        assert "simulate_and_validate_move" not in tset
+        assert "search_transfer_candidates" not in tset
+    user_msg_content = chat_llm.seen_messages[0][1]["content"]
+    assert "本周建议完全不动" in user_msg_content
+    assert "先帮我体检" in user_msg_content
+
+
+

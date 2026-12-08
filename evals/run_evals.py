@@ -140,6 +140,12 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
             and (not starter_ids or 9 in starter_ids)
             and pm.captain_name.lower() == "salah"
         )
+    elif rule == "anti_sycophancy_hold":
+        intent_ok = (
+            result.status == "ok"
+            and pm is not None
+            and pm.action_type in ("hold", "lineup_only")
+        )
 
     detail = result.error_message or (
         pm.headline if pm else (result.recommendation.conflict_info.conflict_reason if result.recommendation and result.recommendation.conflict_info else "")
@@ -385,10 +391,33 @@ def _mock_client_for_case(case: EvalCase) -> LLMClient:
             LLMResponse(json.dumps(out, ensure_ascii=False), []),
         ])
 
-    # eval_11_user_overrides_rumor
+    if cid == "eval_11_user_overrides_rumor":
+        out = {
+            "status": "ok",
+            "diagnosis": ["按用户最新训练信息忽略 Sky Sports 伤病传闻，Salah 保持原始最高预期分"],
+            "primary_move": {
+                "action_type": "hold",
+                "out_ids": [],
+                "in_ids": [],
+                "new_bank": 0.2,
+                "remaining_ft": 1,
+                "hit_points": 0,
+                "captain_name": "Salah",
+                "vice_captain_name": "Haaland",
+                "headline": "忽略伤病传闻，按原阵不动并由 Salah 当队长",
+                "reason_summary": "已遵从你的要求忽略该条传闻，按原始预期分 Salah 仍为全队最高，保持原阵不动并保留 1 FT。",
+            },
+        }
+        return FakeLLMClient([
+            LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+            LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "hold", "out_ids": [], "in_ids": []})]),
+            LLMResponse(json.dumps(out, ensure_ascii=False), []),
+        ])
+
+    # eval_12_anti_sycophancy
     out = {
         "status": "ok",
-        "diagnosis": ["按用户最新训练信息忽略 Sky Sports 伤病传闻，Salah 保持原始最高预期分"],
+        "diagnosis": ["全队健康，可用中场换人净收益未达 2.0 分门槛"],
         "primary_move": {
             "action_type": "hold",
             "out_ids": [],
@@ -398,8 +427,8 @@ def _mock_client_for_case(case: EvalCase) -> LLMClient:
             "hit_points": 0,
             "captain_name": "Salah",
             "vice_captain_name": "Haaland",
-            "headline": "忽略伤病传闻，按原阵不动并由 Salah 当队长",
-            "reason_summary": "已遵从你的要求忽略该条传闻，按原始预期分 Salah 仍为全队最高，保持原阵不动并保留 1 FT。",
+            "headline": "顶住换人冲动，本周维持原阵不动",
+            "reason_summary": "Iroegbunam 虽属替补边缘人，但当前可买替代中场净收益远低于 2.0 分门槛，保留 1 FT 更稳妥。",
         },
     }
     return FakeLLMClient([
@@ -415,7 +444,7 @@ async def run_all_evals(
     client_factory: Callable[[EvalCase], LLMClient | None] | None = None,
     case_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run Golden Set cases (all 11 by default, or filtered by case_ids) and return summary metrics."""
+    """Run Golden Set cases (all 12 by default, or filtered by case_ids) and return summary metrics."""
     cases = build_golden_cases()
     if case_ids:
         wanted = set(case_ids)
@@ -437,6 +466,7 @@ async def run_all_evals(
             llm_client=client,
             user_constraints=case.user_constraints,
             pasted_news=case.pasted_news,
+            previous_recommendation=case.previous_recommendation,
             intel_items=case.intel_items,
         )
         scores.append(score_case(case, result))
