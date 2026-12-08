@@ -1486,11 +1486,37 @@
       }
     }
 
+    function isLineupSameAsSnapshot(lineup, snapshot, inPlayers = []) {
+      if (!lineup || !snapshot || !Array.isArray(snapshot.players)) return false;
+      if (Array.isArray(inPlayers) && inPlayers.length > 0) return false;
+      const starters = Array.isArray(lineup.starters) ? lineup.starters : [];
+      const bench = Array.isArray(lineup.bench) ? lineup.bench : [];
+      const snapStarters = snapshot.players.filter(p => p.is_starter);
+      const snapBench = snapshot.players
+        .filter(p => !p.is_starter)
+        .sort((a, b) => (a.bench_order || 0) - (b.bench_order || 0));
+      if (starters.length !== snapStarters.length || bench.length !== snapBench.length) return false;
+      const snapStarterIds = new Set(snapStarters.map(p => p.id));
+      for (const s of starters) {
+        if (!snapStarterIds.has(s.id)) return false;
+      }
+      for (let i = 0; i < bench.length; i += 1) {
+        if (bench[i].id !== snapBench[i].id) return false;
+      }
+      const snapCap = snapshot.players.find(p => p.is_captain)?.id ?? null;
+      const snapVc = snapshot.players.find(p => p.is_vice_captain)?.id ?? null;
+      const recCap = lineup.captain?.id ?? null;
+      const recVc = lineup.vice_captain?.id ?? null;
+      return snapCap === recCap && snapVc === recVc;
+    }
+
     function previewSuggestedLineup(qaKey) {
       const lineup = state.qaPayloads[qaKey];
       if (!lineup || !state.snapshot) return;
       state.previewLineup = lineup;
       state.previewInPlayers = [];
+      state.highlightSellIds = new Set();
+      state.highlightCaptainName = lineup.captain?.name || '';
       const capName = lineup.captain?.name || '-';
       const formStr = lineup.formation ? `（${lineup.formation} · 队长 ${capName}）` : '';
       document.getElementById('previewBannerText').textContent =
@@ -1505,6 +1531,8 @@
       if (!lineup || !state.snapshot) return;
       state.previewLineup = lineup;
       state.previewInPlayers = entry.inPlayers || [];
+      state.highlightSellIds = new Set(entry.outIds || []);
+      state.highlightCaptainName = entry.captainName || lineup.captain?.name || '';
       const capName = lineup.captain?.name || '-';
       const inNames = state.previewInPlayers.map(p => p.name).filter(Boolean);
       const inPart = inNames.length ? ` · 含转入 ${inNames.join(' / ')}` : '';
@@ -2123,8 +2151,16 @@
           syncPitchHighlights(data.recommendation);
           aiMsg.innerHTML = buildDecisionCardHtml(data, false, isFollowUpChanged);
           const decLineup = data.validated_move_detail?.lineup;
-          if (decLineup && Array.isArray(decLineup.starters) && Array.isArray(decLineup.bench)) {
+          const decInPlayers = data.validated_move_detail?.in_players || [];
+          if (
+            decLineup
+            && Array.isArray(decLineup.starters)
+            && Array.isArray(decLineup.bench)
+            && !isLineupSameAsSnapshot(decLineup, state.snapshot, decInPlayers)
+          ) {
             previewDecisionLineup(`dec-${data.run_id}`);
+          } else if (state.previewLineup) {
+            clearLineupPreview();
           }
         }
         scrollChatToBottom();
@@ -2197,15 +2233,24 @@
       let lineupStripHtml = '';
       if (decLineup && Array.isArray(decLineup.starters) && Array.isArray(decLineup.bench)) {
         const decKey = `dec-${runId}`;
-        state.qaPayloads[decKey] = { lineup: decLineup, inPlayers };
+        state.qaPayloads[decKey] = {
+          lineup: decLineup,
+          inPlayers,
+          outIds: pm.out_ids || [],
+          captainName: pm.captain_name || '',
+        };
         const benchOrderText = decLineup.bench.map(p => escapeHtml(p.name)).join(' → ');
+        const isSameLineup = isLineupSameAsSnapshot(decLineup, state.snapshot, inPlayers);
+        const previewBtnHtml = isSameLineup
+          ? ''
+          : `<button class="ghost" style="padding:4px 10px; font-size:12px;" onclick="previewDecisionLineup('${decKey}')">在左侧预览此阵容</button>`;
         lineupStripHtml = `
           <div class="lineup-strip">
             <div>
               <strong style="color:#6ee7b7;">⚽ 配套最佳排阵（${escapeHtml(decLineup.formation || '-')}）</strong>
               <span class="muted" style="margin-left:6px;">替补顺位：${benchOrderText}</span>
             </div>
-            <button class="ghost" style="padding:4px 10px; font-size:12px;" onclick="previewDecisionLineup('${decKey}')">在左侧预览此阵容</button>
+            ${previewBtnHtml}
           </div>`;
       }
 
