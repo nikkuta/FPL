@@ -241,3 +241,53 @@ def test_ft_threshold_scales_per_free_transfer_used() -> None:
     assert r5_2["valid"] is True and r5_2["ft_threshold_pts"] == 2.0
 
 
+def test_v22_multi_gw_horizon_and_fixture_swing() -> None:
+    from backend.models import FixtureInfo
+    from backend.tools import compute_fixture_swing, compute_horizon_pts
+
+    bundle = load_demo_snapshot()
+    next_gw = bundle.universe.next_gw  # 12
+    # Clear existing fixtures and craft deterministic 5-GW fixtures for team 1 (turning_up) & team 2 (turning_down) & team 3 (dgw_ahead)
+    bundle.universe.fixtures = [
+        # Team 1: GW12=5 (hard), GW13=2, GW14=2, GW15=2 -> turning_up
+        FixtureInfo(event=next_gw, team_h=1, team_a=9, team_h_difficulty=5, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 1, team_h=1, team_a=9, team_h_difficulty=2, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 2, team_h=1, team_a=9, team_h_difficulty=2, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 3, team_h=1, team_a=9, team_h_difficulty=2, team_a_difficulty=3),
+        # Team 2: GW12=2 (easy), GW13=4, GW14=5, GW15=4 -> turning_down
+        FixtureInfo(event=next_gw, team_h=2, team_a=9, team_h_difficulty=2, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 1, team_h=2, team_a=9, team_h_difficulty=4, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 2, team_h=2, team_a=9, team_h_difficulty=5, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 3, team_h=2, team_a=9, team_h_difficulty=4, team_a_difficulty=3),
+        # Team 3: DGW in GW13 -> dgw_ahead
+        FixtureInfo(event=next_gw, team_h=3, team_a=9, team_h_difficulty=3, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 1, team_h=3, team_a=9, team_h_difficulty=2, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 1, team_h=3, team_a=10, team_h_difficulty=2, team_a_difficulty=3),
+    ]
+    p_up = next(p for p in bundle.universe.players.values() if p.team_id == 1)
+    p_down = next(p for p in bundle.universe.players.values() if p.team_id == 2)
+    p_dgw = next(p for p in bundle.universe.players.values() if p.team_id == 3)
+
+    assert compute_fixture_swing(p_up, bundle)[0] == "turning_up"
+    assert compute_fixture_swing(p_down, bundle)[0] == "turning_down"
+    assert compute_fixture_swing(p_dgw, bundle)[0] == "dgw_ahead"
+
+    h3_up = compute_horizon_pts(p_up, bundle, horizon=3)
+    h5_up = compute_horizon_pts(p_up, bundle, horizon=5)
+    assert h5_up > h3_up > 0
+
+    tb = FPLToolbox(bundle)
+    base = tb.evaluate_hold_baseline()
+    assert base["squad_3gw_pts"] > 0
+    assert "FT" in base["roll_ft_hint"]
+    assert len(base["swing_alerts"]) > 0
+
+    sim = tb.simulate_and_validate_move("transfer_1", [12], [16])
+    assert sim["valid"] is True
+    assert "horizon_3gw_net_gain" in sim
+    assert "horizon_5gw_net_gain" in sim
+    assert sim["out_players"][0]["fixture_swing_label"] != ""
+    assert sim["in_players"][0]["fixture_swing_label"] != ""
+
+
+

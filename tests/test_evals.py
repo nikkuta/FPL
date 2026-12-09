@@ -11,9 +11,9 @@ from evals.run_evals import run_all_evals, score_case
 from tests.test_agent_guardrails import FakeLLMClient
 
 
-def test_all_12_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
+def test_all_13_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
     cases = build_golden_cases()
-    assert len(cases) == 12
+    assert len(cases) == 13
     for c in cases:
         assert (DATASETS_DIR / f"{c.case_id}.json").exists()
         assert len(c.bundle.snapshot.players) == 15
@@ -24,7 +24,7 @@ def test_all_12_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
 
 def test_mock_evals_achieve_100_percent() -> None:
     report = asyncio.run(run_all_evals(mode="mock"))
-    assert report["total_cases"] == 12
+    assert report["total_cases"] == 13
     assert report["constraint_compliance_rate"] == 1.0
     assert report["first_pass_guardrail_rate"] == 1.0
     assert report["tool_discipline_rate"] == 1.0

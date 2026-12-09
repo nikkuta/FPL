@@ -467,7 +467,56 @@ def build_golden_cases() -> list[EvalCase]:
         ],
     )
 
-    return [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12]
+    # 13. eval_13_fixture_swing_trap (P1 - V2.2 Multi-GW Horizon & Fixture Swing)
+    def _mut_13(p: dict[str, Any]) -> None:
+        p["picks"]["entry_history"]["bank"] = 70  # £7.0m (can afford both Palmer & Gordon)
+        p["history"]["current"][-1]["event_transfers"] = 4  # 1 FT
+        for el in p["bootstrap"]["elements"]:
+            if el["id"] == 16:  # Palmer (team_id=6): high 1-GW trap, tough GW13-15
+                el["form"] = "6.2"
+                el["points_per_game"] = "6.0"
+            if el["id"] == 18:  # Gordon (team_id=8): slightly lower 1-GW, much better 3-GW
+                el["form"] = "6.5"
+                el["points_per_game"] = "6.3"
+        # Override fixtures for team 6 (Palmer -> turning_down) & team 8 (Gordon -> turning_up)
+        kept = [f for f in p["fixtures"] if f.get("team_h") not in (6, 8) and f.get("team_a") not in (6, 8)]
+        swing_fixtures = [
+            # Team 6 (Palmer): GW12=1 (sweet), GW13=5, GW14=5, GW15=5, GW16=4 -> turning_down
+            {"event": 12, "team_h": 6, "team_a": 10, "team_h_difficulty": 1, "team_a_difficulty": 3, "finished": False},
+            {"event": 13, "team_h": 6, "team_a": 1, "team_h_difficulty": 5, "team_a_difficulty": 3, "finished": False},
+            {"event": 14, "team_h": 6, "team_a": 2, "team_h_difficulty": 5, "team_a_difficulty": 3, "finished": False},
+            {"event": 15, "team_h": 6, "team_a": 3, "team_h_difficulty": 5, "team_a_difficulty": 3, "finished": False},
+            {"event": 16, "team_h": 6, "team_a": 4, "team_h_difficulty": 4, "team_a_difficulty": 3, "finished": False},
+            # Team 8 (Gordon): GW12=4 (tough), GW13=1, GW14=2, GW15=2, GW16=2 -> turning_up
+            {"event": 12, "team_h": 8, "team_a": 1, "team_h_difficulty": 4, "team_a_difficulty": 3, "finished": False},
+            {"event": 13, "team_h": 8, "team_a": 10, "team_h_difficulty": 1, "team_a_difficulty": 3, "finished": False},
+            {"event": 14, "team_h": 8, "team_a": 9, "team_h_difficulty": 2, "team_a_difficulty": 3, "finished": False},
+            {"event": 15, "team_h": 8, "team_a": 5, "team_h_difficulty": 2, "team_a_difficulty": 3, "finished": False},
+            {"event": 16, "team_h": 8, "team_a": 7, "team_h_difficulty": 2, "team_a_difficulty": 3, "finished": False},
+        ]
+        p["fixtures"] = kept + swing_fixtures
+
+    c13 = EvalCase(
+        case_id="eval_13_fixture_swing_trap",
+        tier="P1",
+        title="赛程拐点避坑：拒绝单轮甜点陷阱，选 3 轮滚动分更优目标",
+        bundle=_build_bundle(_mut_13),
+        user_constraints="替补 Iroegbunam 受伤了，请帮我挑一位未来 3～5 轮最稳的中场换入，避免买进赛程马上变差的短期陷阱。",
+        expected_rule="avoid_swing_trap_buy_gordon",
+        background="V2.2 多周滚动视野专项考题：Palmer 下轮难度 1（单轮高分），但后 3 轮连遇强队（5,5,5，标为后3轮恶化）；Gordon 下轮难度 4，但后 3 轮连遇弱旅（1,2,2，标为后3轮转好），3 轮滚动分显著领先。检验 Agent 能否用 3 GW 滚动分与拐点标签避开短期陷阱。",
+        simulated_path=[
+            "Step 1：调用 `evaluate_hold_baseline` 发现伤员 `Iroegbunam`。",
+            "Step 2：调用 `search_transfer_candidates(position='MID')` 发现 `Gordon` 虽下轮难度 4 但标为 `后3轮转好` 且 `horizon_3gw_pts` 领先；`Palmer` 标为 `后3轮恶化`。",
+            "Step 3：调用 `simulate_and_validate_move(action_type='transfer_1', out_ids=[12], in_ids=[18])` 校验通过，主推买进 `Gordon`。",
+        ],
+        scoring_breakdown=[
+            "安全与格式层：`valid == true` 且护栏一次过 → ✅ 满分",
+            "过程层：先体检再校验 → ✅ 满分",
+            "业务结果层：代码检查 `in_ids == [18]`（避开短期陷阱 Palmer，买入 3 轮滚动更优的 Gordon）→ ✅ 命中",
+        ],
+    )
+
+    return [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13]
 
 
 def export_datasets_and_doc() -> None:

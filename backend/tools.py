@@ -24,6 +24,13 @@ REQUIRED_POS_COUNTS: dict[Position, int] = {
 }
 
 FT_THRESHOLD_DEFAULT = 2.0  # Aligned with FPL Review standard FT Value (~2.0 pts)
+HORIZON_WEIGHTS: tuple[float, ...] = (1.00, 0.85, 0.70, 0.55, 0.45)
+SWING_LABELS: dict[str, str] = {
+    "dgw_ahead": "未来含双赛",
+    "turning_up": "后3轮转好",
+    "turning_down": "后3轮恶化",
+    "steady": "平稳",
+}
 
 
 def _to_tenths(amount_m: float) -> int:
@@ -32,6 +39,18 @@ def _to_tenths(amount_m: float) -> int:
 
 def _from_tenths(tenths: int) -> float:
     return round(tenths / 10.0, 1)
+
+
+def _gw_diffs_for_player(player: UniversePlayer, bundle: SnapshotBundle, gw: int) -> list[int]:
+    team_fixtures = [
+        f
+        for f in bundle.universe.fixtures
+        if f.event == gw and (f.team_h == player.team_id or f.team_a == player.team_id)
+    ]
+    return [
+        f.team_h_difficulty if f.team_h == player.team_id else f.team_a_difficulty
+        for f in team_fixtures
+    ]
 
 
 def compute_expected_pts(
@@ -63,22 +82,79 @@ def compute_expected_pts(
     if avail == 0.0:
         return 0.0
 
-    next_gw = bundle.universe.next_gw
-    team_fixtures = [
-        f
-        for f in bundle.universe.fixtures
-        if f.event == next_gw and (f.team_h == player.team_id or f.team_a == player.team_id)
-    ]
-
-    if not team_fixtures:
+    diffs = _gw_diffs_for_player(player, bundle, bundle.universe.next_gw)
+    if not diffs:
         return 0.0
 
-    fdr_mult = 0.0
-    for f in team_fixtures:
-        diff = f.team_h_difficulty if f.team_h == player.team_id else f.team_a_difficulty
-        fdr_mult += FDR_MULTIPLIER.get(diff, 1.0)
-
+    fdr_mult = sum(FDR_MULTIPLIER.get(diff, 1.0) for diff in diffs)
     return round(base * avail * fdr_mult, 2)
+
+
+def compute_horizon_pts(
+    player: UniversePlayer,
+    bundle: SnapshotBundle,
+    *,
+    horizon: int = 3,
+    excluded: bool = False,
+) -> float:
+    """Deterministic time-decayed expected points over next `horizon` GWs (3 or 5)."""
+    if excluded or horizon <= 0:
+        return 0.0
+
+    base = 0.6 * player.form + 0.4 * player.ppg
+    if base <= 0.0:
+        return 0.0
+
+    next_gw = bundle.universe.next_gw
+    total = 0.0
+    for offset in range(min(horizon, len(HORIZON_WEIGHTS))):
+        weight = HORIZON_WEIGHTS[offset]
+        if player.status == "a":
+            avail = 1.0
+        elif player.status == "d":
+            chance = player.chance_of_playing if player.chance_of_playing is not None else 50
+            first_avail = max(0.0, min(1.0, chance / 100.0))
+            avail = first_avail if offset == 0 else max(first_avail, 0.85)
+        else:
+            avail = 0.0
+
+        if avail == 0.0:
+            continue
+
+        diffs = _gw_diffs_for_player(player, bundle, next_gw + offset)
+        if not diffs:
+            continue
+        fdr_mult = sum(FDR_MULTIPLIER.get(diff, 1.0) for diff in diffs)
+        total += base * avail * fdr_mult * weight
+
+    return round(total, 2)
+
+
+def compute_fixture_swing(
+    player: UniversePlayer,
+    bundle: SnapshotBundle,
+) -> tuple[str, str]:
+    """Identify fixture swing signal by comparing GW+1 difficulty vs GW+2..4 average."""
+    next_gw = bundle.universe.next_gw
+    gw_diffs = [_gw_diffs_for_player(player, bundle, next_gw + offset) for offset in range(5)]
+
+    # Double gameweek ahead in GW+2..5
+    if any(len(d) >= 2 for d in gw_diffs[1:]):
+        return "dgw_ahead", SWING_LABELS["dgw_ahead"]
+
+    d1_list = gw_diffs[0]
+    d2_4_list = [d for sub in gw_diffs[1:4] for d in sub]
+    if not d1_list or not d2_4_list:
+        return "steady", SWING_LABELS["steady"]
+
+    d1 = sum(d1_list) / len(d1_list)
+    d2_4 = sum(d2_4_list) / len(d2_4_list)
+
+    if (d1 >= 3.5 and d1 - d2_4 >= 0.8) or (d2_4 <= 2.3 and d1 - d2_4 >= 0.5):
+        return "turning_up", SWING_LABELS["turning_up"]
+    if (d1 <= 2.5 and d2_4 - d1 >= 0.8) or (d2_4 >= 3.7 and d2_4 - d1 >= 0.5):
+        return "turning_down", SWING_LABELS["turning_down"]
+    return "steady", SWING_LABELS["steady"]
 
 
 class FPLToolbox:
@@ -97,11 +173,30 @@ class FPLToolbox:
         self._xpts_cache: dict[int, float] = {
             pid: compute_expected_pts(p, bundle) for pid, p in self.universe.players.items()
         }
+        self._h3_cache: dict[int, float] = {
+            pid: compute_horizon_pts(p, bundle, horizon=3) for pid, p in self.universe.players.items()
+        }
+        self._h5_cache: dict[int, float] = {
+            pid: compute_horizon_pts(p, bundle, horizon=5) for pid, p in self.universe.players.items()
+        }
+        self._swing_cache: dict[int, tuple[str, str]] = {
+            pid: compute_fixture_swing(p, bundle) for pid, p in self.universe.players.items()
+        }
 
     def expected_pts(self, player_id: int, excluded: bool = False) -> float:
         if excluded:
             return 0.0
         return self._xpts_cache.get(player_id, 0.0)
+
+    def horizon_pts(self, player_id: int, *, horizon: int = 3, excluded: bool = False) -> float:
+        if excluded:
+            return 0.0
+        if horizon == 5:
+            return self._h5_cache.get(player_id, 0.0)
+        return self._h3_cache.get(player_id, 0.0)
+
+    def fixture_swing(self, player_id: int) -> tuple[str, str]:
+        return self._swing_cache.get(player_id, ("steady", SWING_LABELS["steady"]))
 
     def _intel_alert_dict(self, player_id: int) -> dict[str, Any] | None:
         item = self._intel_by_id.get(player_id)
@@ -151,6 +246,9 @@ class FPLToolbox:
                 continue
 
             xpts = self.expected_pts(pid)
+            h3 = self.horizon_pts(pid, horizon=3)
+            h5 = self.horizon_pts(pid, horizon=5)
+            swing_code, swing_label = self.fixture_swing(pid)
             candidates.append(
                 {
                     "id": p.id,
@@ -166,7 +264,12 @@ class FPLToolbox:
                     "xgi_per_90": p.xgi_per_90,
                     "intel_alert": self._intel_alert_dict(p.id),
                     "next_3_fdr": p.next_5_fdr[:3],
+                    "next_5_fdr": p.next_5_fdr,
                     "expected_pts": xpts,
+                    "horizon_3gw_pts": h3,
+                    "horizon_5gw_pts": h5,
+                    "fixture_swing": swing_code,
+                    "fixture_swing_label": swing_label,
                 }
             )
 
@@ -179,7 +282,15 @@ class FPLToolbox:
                 ),
             }
 
-        candidates.sort(key=lambda c: (-c["expected_pts"], -c["form"], c["now_cost"], c["id"]))
+        candidates.sort(
+            key=lambda c: (
+                -(0.7 * c["horizon_3gw_pts"] + 0.3 * c["expected_pts"]),
+                -c["expected_pts"],
+                -c["form"],
+                c["now_cost"],
+                c["id"],
+            )
+        )
         return {
             "ok": True,
             "position": pos_upper,
@@ -233,6 +344,7 @@ class FPLToolbox:
             }
 
         p = matches[0]
+        swing_code, swing_label = self.fixture_swing(p.id)
         return {
             "ok": True,
             "player": {
@@ -261,6 +373,10 @@ class FPLToolbox:
                 "intel_alert": self._intel_alert_dict(p.id),
                 "next_5_fdr": p.next_5_fdr,
                 "expected_pts": self.expected_pts(p.id),
+                "horizon_3gw_pts": self.horizon_pts(p.id, horizon=3),
+                "horizon_5gw_pts": self.horizon_pts(p.id, horizon=5),
+                "fixture_swing": swing_code,
+                "fixture_swing_label": swing_label,
                 "note": "官方 form 与 ppg 已包含历史 DefCon(+2) 得分，defensive_contribution 仅作未来保底能力参考，切勿重复加分。",
             },
         }
@@ -421,6 +537,17 @@ class FPLToolbox:
 
         ft = self.snapshot.free_transfers
         ft_threshold = FT_THRESHOLD_DEFAULT if ft < 5 else 0.0
+        squad_3gw_pts = round(sum(self.horizon_pts(p.id, horizon=3) for p in self.snapshot.players), 2)
+        swing_alerts: list[str] = []
+        for p in self.snapshot.players:
+            sc, slabel = self.fixture_swing(p.id)
+            if sc != "steady":
+                swing_alerts.append(f"{p.name}({p.team})：{slabel}")
+        roll_ft_hint = (
+            f"若本周选择不动，下周可用 FT 将滚存至 {ft + 1} 个，可用于低成本双换应对赛程拐点。"
+            if ft < 5
+            else "当前已满 5 FT 上限，保留不会再增加名额。"
+        )
 
         return {
             "ok": True,
@@ -429,6 +556,9 @@ class FPLToolbox:
             "as_is_score": as_is_score,
             "best_no_transfer_score": best_no_transfer_score,
             "lineup_only_gain": lineup_gain,
+            "squad_3gw_pts": squad_3gw_pts,
+            "roll_ft_hint": roll_ft_hint,
+            "swing_alerts": swing_alerts,
             "recommended_no_transfer_lineup": best_lineup,
             "pain_points": pain_points,
         }
@@ -606,13 +736,21 @@ class FPLToolbox:
             free_transfers_used = min(transfers_count, ft)
             effective_ft_cost_count = max(0, free_transfers_used - (1 if ft == 5 else 0))
             ft_threshold = round(effective_ft_cost_count * FT_THRESHOLD_DEFAULT, 1)
+            out_h3 = sum(self.horizon_pts(pid, horizon=3) for pid in out_list)
+            in_h3 = sum(self.horizon_pts(pid, horizon=3) for pid in in_list)
+            out_h5 = sum(self.horizon_pts(pid, horizon=5) for pid in out_list)
+            in_h5 = sum(self.horizon_pts(pid, horizon=5) for pid in in_list)
+            horizon_3gw_net_gain = round((in_h3 - out_h3) - hit_points, 2)
+            horizon_5gw_net_gain = round((in_h5 - out_h5) - hit_points, 2)
         else:
             ft_threshold = FT_THRESHOLD_DEFAULT if ft < 5 else 0.0
+            horizon_3gw_net_gain = 0.0
+            horizon_5gw_net_gain = 0.0
         advice_note = ""
-        if transfers_count > 0 and net_pts_gain < ft_threshold:
+        if transfers_count > 0 and net_pts_gain < ft_threshold and horizon_3gw_net_gain < ft_threshold:
             advice_note = (
-                f"提示：纯净净收益 {net_pts_gain:+.2f} 分低于参考门槛 {ft_threshold:.1f} 分"
-                f"（消耗 {min(transfers_count, ft)} 个 FT），"
+                f"提示：纯净净收益（1轮 {net_pts_gain:+.2f} 分 / 3轮滚动 {horizon_3gw_net_gain:+.2f} 分）"
+                f"低于参考门槛 {ft_threshold:.1f} 分（消耗 {min(transfers_count, ft)} 个 FT），"
                 "除非清理伤员或应对赛程拐点，否则可优先考虑保留 FT 不动。"
             )
 
@@ -624,6 +762,8 @@ class FPLToolbox:
                     "id": pid,
                     "name": self._squad_by_id[pid].name,
                     "selling_price": self._squad_by_id[pid].selling_price,
+                    "fixture_swing": self.fixture_swing(pid)[0],
+                    "fixture_swing_label": self.fixture_swing(pid)[1],
                 }
                 for pid in out_list
             ],
@@ -632,6 +772,8 @@ class FPLToolbox:
                     "id": pid,
                     "name": self.universe.players[pid].name,
                     "now_cost": self.universe.players[pid].now_cost,
+                    "fixture_swing": self.fixture_swing(pid)[0],
+                    "fixture_swing_label": self.fixture_swing(pid)[1],
                 }
                 for pid in in_list
             ],
@@ -643,6 +785,8 @@ class FPLToolbox:
             "new_best_score": new_score,
             "baseline_no_transfer_score": base_score,
             "net_pts_gain": net_pts_gain,
+            "horizon_3gw_net_gain": horizon_3gw_net_gain,
+            "horizon_5gw_net_gain": horizon_5gw_net_gain,
             "ft_threshold_pts": ft_threshold,
             "advice_note": advice_note,
             "lineup": best_lineup,

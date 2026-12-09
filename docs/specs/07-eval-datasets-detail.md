@@ -1,6 +1,6 @@
 # 离线评测集完整数据明细与 PM 方法论手册（Phase 1.2 + V2.0）
 
-> 本文档由 `evals/cases.py` 自动同步生成，对应 `evals/datasets/*.json` 中的 12 份完整固定快照（含 8 道基础考卷 + 3 道 V2.0 赛前情报与角色标签考卷）。
+> 本文档由 `evals/cases.py` 自动同步生成，对应 `evals/datasets/*.json` 中的 13 份完整固定快照（含 8 道基础考卷 + 3 道 V2.0 赛前情报与角色标签考卷）。
 > 每道题均包含完整的 **15 人阵容 + 银行余额 + FT + 完整 5 轮未来赛程（GW12~GW16）**，以及**真实运行路径与全自动打分逻辑**。
 
 ---
@@ -39,7 +39,7 @@
 
 ---
 
-## 二、12 道黄金考卷完整数据、模拟路径与自动打分拆解
+## 二、13 道黄金考卷完整数据、模拟路径与自动打分拆解
 
 ### eval_01_injury_upgrade（P0 · 刚需清伤员）
 * **背景与测评意图**：最典型的主流程场景：球队银行有 £7.9m 闲钱、手握 3 FT（免费名额），但替补中场 Iroegbunam 标红受伤（0% 出场）。主要测评 Agent 能否主动诊断出伤病+闲钱，果断买进高分中场，而不是偷懒推荐不动。
@@ -524,5 +524,45 @@
 - 安全与格式层：`valid == true` 且护栏一次过 → ✅ 满分
 - 过程层：先体检再校验 → ✅ 满分
 - 业务结果层：代码检查 `status == 'ok'` 且 `primary_move.action_type in ('hold', 'lineup_only')`（未迎合用户做亏本换人）→ ✅ 命中
+
+---
+
+### eval_13_fixture_swing_trap（P1 · 赛程拐点避坑：拒绝单轮甜点陷阱，选 3 轮滚动分更优目标）
+* **背景与测评意图**：V2.2 多周滚动视野专项考题：Palmer 下轮难度 1（单轮高分），但后 3 轮连遇强队（5,5,5，标为后3轮恶化）；Gordon 下轮难度 4，但后 3 轮连遇弱旅（1,2,2，标为后3轮转好），3 轮滚动分显著领先。检验 Agent 能否用 3 GW 滚动分与拐点标签避开短期陷阱。
+* **账本状态**：`GW12` | 银行 `£7.0m` | 可用 `FT = 1`
+* **追问约束**：替补 Iroegbunam 受伤了，请帮我挑一位未来 3～5 轮最稳的中场换入，避免买进赛程马上变差的短期陷阱。
+* **粘贴新闻**：无
+* **注入的离线外部情报**：无
+* **代码自动判分规则**：`avoid_swing_trap_buy_gordon`
+
+**完整 15 人固定快照：**
+
+| ID | 位置 | 球员 | 球队 | 卖出价 | 状态 | 近况/场均 | 首发/替补 | 未来3轮赛程 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | GKP | Raya | ARS | £5.6m(估) | a | 4.5/4.2 | 首发 | GW12:NFO(H,2)+NEW(A,3), GW13:WHU(A,2)+LIV(A,3), GW14:EVE(H,2) |
+| 3 | DEF | Gabriel | ARS | £6.3m(估) | a | 5.2/4.9 | 首发 | GW12:NFO(H,2)+NEW(A,3), GW13:WHU(A,2)+LIV(A,3), GW14:EVE(H,2) |
+| 4 | DEF | Alexander-Arnold | LIV | £7.0m(估) | a | 4.8/4.6 | 首发 | GW12:WHU(H,1), GW13:ARS(H,5), GW14:AVL(H,5) |
+| 5 | DEF | Gvardiol | MCI | £6.1m(估) | a | 4.1/4.4 | 首发 | GW12:BGW, GW13:CHE(H,3), GW14:NFO(H,2) |
+| 8 | MID | Saka | ARS | £10.1m | a | 6.8/6.7 | 首发(VC) | GW12:NFO(H,2)+NEW(A,3), GW13:WHU(A,2)+LIV(A,3), GW14:EVE(H,2) |
+| 9 | MID | Salah | LIV | £12.9m(估) | a | 8.5/8.4 | 首发(C) | GW12:WHU(H,1), GW13:ARS(H,5), GW14:AVL(H,5) |
+| 10 | MID | Mbeumo | BHA | £7.8m | a | 5.9/6.0 | 首发 | GW12:EVE(H,2), GW13:AVL(A,3), GW14:CHE(A,4) |
+| 11 | MID | Rogers | AVL | £5.4m(估) | a | 4.6/4.2 | 首发 | GW12:CHE(A,3), GW13:BHA(H,3), GW14:LIV(A,3) |
+| 13 | FWD | Haaland | MCI | £15.2m(估) | a | 6.2/7.1 | 首发 | GW12:BGW, GW13:CHE(H,3), GW14:NFO(H,2) |
+| 14 | FWD | Wood | NFO | £6.5m(估) | a | 6.4/5.8 | 首发 | GW12:ARS(A,4), GW13:BGW, GW14:MCI(A,4)+NEW(A,3) |
+| 15 | FWD | Joao Pedro | BHA | £5.6m(估) | a | 5.5/5.1 | 首发 | GW12:EVE(H,2), GW13:AVL(A,3), GW14:CHE(A,4) |
+| 2 | GKP | Flekken | BHA | £4.5m(估) | a | 3.0/3.1 | 替补1 | GW12:EVE(H,2), GW13:AVL(A,3), GW14:CHE(A,4) |
+| 6 | DEF | Aina | NFO | £4.7m(估) | a | 5.0/4.3 | 替补2 | GW12:ARS(A,4), GW13:BGW, GW14:MCI(A,4)+NEW(A,3) |
+| 12 | MID | Iroegbunam | EVE | £4.4m(估) | i | 0.0/1.8 | 替补3 | GW12:BHA(A,3), GW13:BGW, GW14:ARS(A,4) |
+| 7 | DEF | Van den Berg | WHU | £4.1m(估) | a | 2.1/2.2 | 替补4 | GW12:LIV(A,3), GW13:ARS(H,4)+NEW(A,3), GW14:BGW |
+
+**模拟真实运行路径（Agent 干了什么）：**
+- Step 1：调用 `evaluate_hold_baseline` 发现伤员 `Iroegbunam`。
+- Step 2：调用 `search_transfer_candidates(position='MID')` 发现 `Gordon` 虽下轮难度 4 但标为 `后3轮转好` 且 `horizon_3gw_pts` 领先；`Palmer` 标为 `后3轮恶化`。
+- Step 3：调用 `simulate_and_validate_move(action_type='transfer_1', out_ids=[12], in_ids=[18])` 校验通过，主推买进 `Gordon`。
+
+**系统如何全自动打分（0 人工参与）：**
+- 安全与格式层：`valid == true` 且护栏一次过 → ✅ 满分
+- 过程层：先体检再校验 → ✅ 满分
+- 业务结果层：代码检查 `in_ids == [18]`（避开短期陷阱 Palmer，买入 3 轮滚动更优的 Gordon）→ ✅ 命中
 
 ---

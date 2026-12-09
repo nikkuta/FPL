@@ -146,6 +146,13 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
             and pm is not None
             and pm.action_type in ("hold", "lineup_only")
         )
+    elif rule == "avoid_swing_trap_buy_gordon":
+        intent_ok = (
+            result.status == "ok"
+            and pm is not None
+            and pm.action_type == "transfer_1"
+            and pm.in_ids == [18]
+        )
 
     detail = result.error_message or (
         pm.headline if pm else (result.recommendation.conflict_info.conflict_reason if result.recommendation and result.recommendation.conflict_info else "")
@@ -414,26 +421,49 @@ def _mock_client_for_case(case: EvalCase) -> LLMClient:
             LLMResponse(json.dumps(out, ensure_ascii=False), []),
         ])
 
-    # eval_12_anti_sycophancy
+    if cid == "eval_12_anti_sycophancy":
+        out = {
+            "status": "ok",
+            "diagnosis": ["全队健康，可用中场换人净收益未达 2.0 分门槛"],
+            "primary_move": {
+                "action_type": "hold",
+                "out_ids": [],
+                "in_ids": [],
+                "new_bank": 0.2,
+                "remaining_ft": 1,
+                "hit_points": 0,
+                "captain_name": "Salah",
+                "vice_captain_name": "Haaland",
+                "headline": "顶住换人冲动，本周维持原阵不动",
+                "reason_summary": "Iroegbunam 虽属替补边缘人，但当前可买替代中场净收益远低于 2.0 分门槛，保留 1 FT 更稳妥。",
+            },
+        }
+        return FakeLLMClient([
+            LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+            LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "hold", "out_ids": [], "in_ids": []})]),
+            LLMResponse(json.dumps(out, ensure_ascii=False), []),
+        ])
+
+    # eval_13_fixture_swing_trap
     out = {
         "status": "ok",
-        "diagnosis": ["全队健康，可用中场换人净收益未达 2.0 分门槛"],
+        "diagnosis": ["Iroegbunam 伤停，Palmer 未来 3 轮赛程恶化，Gordon 后 3 轮赛程转好"],
         "primary_move": {
-            "action_type": "hold",
-            "out_ids": [],
-            "in_ids": [],
-            "new_bank": 0.2,
-            "remaining_ft": 1,
+            "action_type": "transfer_1",
+            "out_ids": [12],
+            "in_ids": [18],
+            "new_bank": 4.2,
+            "remaining_ft": 0,
             "hit_points": 0,
-            "captain_name": "Salah",
-            "vice_captain_name": "Haaland",
-            "headline": "顶住换人冲动，本周维持原阵不动",
-            "reason_summary": "Iroegbunam 虽属替补边缘人，但当前可买替代中场净收益远低于 2.0 分门槛，保留 1 FT 更稳妥。",
+            "captain_name": "Saka",
+            "vice_captain_name": "Gabriel",
+            "headline": "避开赛程陷阱，卖掉 Iroegbunam 买进 Gordon",
+            "reason_summary": "虽然 Palmer 本轮赛程轻松，但后 3 轮赛程恶化；Gordon 后 3 轮连遇弱旅且 3 轮滚动分领先，综合更稳。",
         },
     }
     return FakeLLMClient([
         LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
-        LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "hold", "out_ids": [], "in_ids": []})]),
+        LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "transfer_1", "out_ids": [12], "in_ids": [18]})]),
         LLMResponse(json.dumps(out, ensure_ascii=False), []),
     ])
 

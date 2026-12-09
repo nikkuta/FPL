@@ -2288,10 +2288,17 @@
           </div>`;
       }
 
+      const formatSwingBadge = (p) => {
+        if (!p || !p.fixture_swing || p.fixture_swing === 'steady') return '';
+        const label = p.fixture_swing_label || p.fixture_swing;
+        const cls = p.fixture_swing === 'turning_up' || p.fixture_swing === 'dgw_ahead' ? 'ok' : 'est';
+        return `<span class="badge ${cls}" style="font-size:10px; padding:1px 6px; margin-left:4px;">${escapeHtml(label)}</span>`;
+      };
+
       let transferBarHtml = '';
       if (outPlayers.length && inPlayers.length) {
-        const outText = outPlayers.map(p => `${escapeHtml(p.name)} (£${Number(p.selling_price).toFixed(1)}m)`).join(' + ');
-        const inText = inPlayers.map(p => `${escapeHtml(p.name)} (£${Number(p.now_cost).toFixed(1)}m)`).join(' + ');
+        const outText = outPlayers.map(p => `${escapeHtml(p.name)} (£${Number(p.selling_price).toFixed(1)}m)${formatSwingBadge(p)}`).join(' + ');
+        const inText = inPlayers.map(p => `${escapeHtml(p.name)} (£${Number(p.now_cost).toFixed(1)}m)${formatSwingBadge(p)}`).join(' + ');
         transferBarHtml = `
           <div class="transfer-strip">
             <div class="tf-side out">
@@ -2307,8 +2314,10 @@
       }
 
       const netGain = typeof detail.net_pts_gain === 'number' ? detail.net_pts_gain : null;
+      const h3Gain = typeof detail.horizon_3gw_net_gain === 'number' ? detail.horizon_3gw_net_gain : null;
+      const h3Part = h3Gain !== null ? ` · 3轮滚动 ${h3Gain >= 0 ? '+' : ''}${h3Gain.toFixed(2)} 分` : '';
       const gainBadge = netGain !== null && outPlayers.length > 0
-        ? `<span class="badge ${netGain >= 0 ? 'ok' : 'est'}">预期净收益 ${netGain >= 0 ? '+' : ''}${netGain.toFixed(2)} 分</span>`
+        ? `<span class="badge ${netGain >= 0 ? 'ok' : 'est'}">本轮净收益 ${netGain >= 0 ? '+' : ''}${netGain.toFixed(2)} 分${h3Part}</span>`
         : '';
 
       const hitText = pm.hit_points > 0
