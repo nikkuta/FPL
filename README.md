@@ -12,7 +12,7 @@
    - **大模型（Agent）**只负责 4 件真正需要智能的事：① 赛前 RSS 情报提炼与非结构化伤停/轮换语义解析（经三重确定性防幻觉校验）；② 自然语言 What-if 约束转译与 4 路意图分流；③ 多轮工具编排与报错后的自我修正；④ 基于真实工具结果的权衡拍板与教练式自然对话。
 3. **零黑盒编排 + 确定性护栏**：拒绝 RAG、LangGraph、Multi-Agent 与自动提交（严守 HITL）；采用原生轻量 Tool-Calling 循环（8 步熔断 + 最多 2 次护栏打回重做），代码逐字段核对结构化输出与工具返回值，封杀数字幻觉。
 4. **双轨 Agent Evals**：
-   - **离线回放评测（Offline Replay）**：13 道固定快照黄金考卷（7 道 P0 核心底线 + 6 道 P1 高阶边界，覆盖基础规则、V2.0 隐性情报与角色上限、V2.1 反迎合、V2.2 赛程拐点陷阱）× 3 层确定性评分器，无需等待真实英超开赛即可一键回归。
+   - **离线回放评测（Offline Replay）**：14 道固定快照黄金考卷（7 道 P0 核心底线 + 7 道 P1 高阶边界，87 人/14 队可控候选池，覆盖基础规则、V2.0 隐性情报与角色上限、V2.1 反迎合、V2.2 赛程拐点陷阱、B-27 大池排雷）× 3 层确定性评分器 + 耗时/Token/反迎合率监控，无需等待真实英超开赛即可一键回归。
    - **在线前向复盘（Online Outcome）**：记录 HITL 采纳状态（每轮互斥保留最新 1 条），赛后拉取官方 `event/{gw}/live/` 真实得分对比 Hold Baseline（原封不动对照得分）与全服均分。
 
 ---
@@ -98,7 +98,7 @@ cp data/onemove.db ~/Desktop/onemove_backup_$(date +%Y%m%d).db
 # 1. 运行全量单元测试（覆盖快照/FT、5 工具硬规则与多周视野、护栏与 4 路路由、情报管线、SQLite 复盘、API 并发与限流、评分器）
 pytest -q
 
-# 2. 运行 0 Token 离线评测自检（验证 13 道黄金考卷与 3 层自动评分器逻辑）
+# 2. 运行 0 Token 离线评测自检（验证 14 道黄金考卷与 3 层自动评分器逻辑）
 python3 -m evals.run_evals --mode mock
 
 # 3. 运行真实大模型离线评测（需配置 DEEPSEEK_API_KEY，结果写入 evals/latest_report.json；支持 --case 定向单题回归）
@@ -112,7 +112,7 @@ python3 -m evals.run_evals --mode live
 ### 核心复盘与项目进度
 - **[PM 复盘与面试沉淀](docs/pm-retrospective.md)**：产品取舍、确定性/模型边界、红队审计漏洞闭环、实网调优与高频面试 Q&A
 - **[项目进度与决策记录](docs/progress.md)**：Phase 0 → Phase 2 路线图与已决事项（D-01 ~ D-16）
-- **[问题池与迭代清单](docs/backlog.md)**：V1.0.x → V2.2 全量需求与缺陷闭环台账
+- **[问题池与迭代清单](docs/backlog.md)**：V1.0.x → V2.4 全量需求与缺陷闭环台账
 - **[协作规范（AGENTS.md）](AGENTS.md)**：防许愿式编程铁律、确定性边界与双轨评测约束
 
 ### Phase 0：调研、产品与架构设计
@@ -123,15 +123,17 @@ python3 -m evals.run_evals --mode live
 - **[系统架构与关键数据对象](docs/03-architecture-and-data-model.md)**：技术选型、上下文工程、5 工具契约与护栏机制
 - **[架构与 Agent 原理详解（零基础版）](docs/03-architecture-explained.md)**：面向 PM 的大白话通解与调用链实例
 
-### Phase 1 ~ V2.2：分模块工程规格（Specs）
+### Phase 1 ~ V2.4：分模块工程规格（Specs）
 - **[01 · 快照拉取与 FT/卖出价底座](docs/specs/01-snapshot-and-ft-prd.md)**（`backend/models.py`、`backend/fpl_client.py`）
 - **[02 · 5 个确定性工具与硬规则校验器](docs/specs/02-deterministic-tools-prd.md)**（`backend/tools.py`）
 - **[03 · 原生 Agent 编排循环与护栏](docs/specs/03-agent-core-prd.md)**（`backend/agent.py`）
 - **[04 · SQLite 本地账本与赛后复盘计分](docs/specs/04-storage-and-review-prd.md)**（`backend/storage.py`）
 - **[05 · FastAPI 接口层与 SSE 流式编排](docs/specs/05-fastapi-and-sse-prd.md)**（`backend/main.py`）
 - **[06 · 轻量单页工作台前端](docs/specs/06-frontend-workbench-prd.md)**（`frontend/index.html`）
-- **[07 · 离线回放评测基线 PRD](docs/specs/07-offline-evals-prd.md)** & **[13 道考卷明细与 PM 方法论手册](docs/specs/07-eval-datasets-detail.md)**（`evals/`）
+- **[07 · 离线回放评测基线 PRD](docs/specs/07-offline-evals-prd.md)** & **[14 道考卷明细与 PM 方法论手册](docs/specs/07-eval-datasets-detail.md)**（`evals/`）
 - **[08 · 双轨意图路由与轻问答 PRD](docs/specs/08-intent-router-and-qa-prd.md)**（V1.5）
 - **[09 · 自动赛前情报富集 PRD](docs/specs/09-auto-news-enrichment-prd.md)** & **[通解](docs/specs/09-auto-news-enrichment-explained.md)**（V2.0）
 - **[10 · 反迎合机制与 `chat_explain` 讨论轨 PRD](docs/specs/10-anti-sycophancy-and-chat-explain-prd.md)**（V2.1）
 - **[11 · 3～5 GW 多周滚动视野与赛程拐点 PRD](docs/specs/11-multi-gw-horizon-prd.md)**（V2.2）
+- **[12 · 全链路审计存证与 Evals 耗时/Token PRD](docs/specs/12-audit-trail-and-eval-metrics-prd.md)**（B-23）
+- **[13 · 离线评测候选池扩容与大池排雷 PRD](docs/specs/13-eval-pool-expansion-prd.md)**（B-27）

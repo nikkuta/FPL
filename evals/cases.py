@@ -82,7 +82,7 @@ def _build_bundle(
 
 
 def build_golden_cases() -> list[EvalCase]:
-    """Construct all 13 complete frozen Golden Set eval cases."""
+    """Construct all 14 complete frozen Golden Set eval cases."""
 
     # 1. eval_01_injury_upgrade (P0)
     c1 = EvalCase(

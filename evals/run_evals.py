@@ -521,7 +521,7 @@ async def run_all_evals(
     client_factory: Callable[[EvalCase], LLMClient | None] | None = None,
     case_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run Golden Set cases (all 13 by default, or filtered by case_ids) and return summary metrics."""
+    """Run Golden Set cases (all 14 by default, or filtered by case_ids) and return summary metrics."""
     cases = build_golden_cases()
     if case_ids:
         wanted = set(case_ids)
