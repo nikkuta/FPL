@@ -234,6 +234,9 @@ def create_app(
                     "user_action": r.user_action,
                     "created_at": r.created_at,
                     "headline": r.recommendation.primary_move.headline,
+                    "alternatives": [
+                        alt.model_dump() for alt in (r.recommendation.alternatives or [])
+                    ],
                     "review": rev.model_dump() if rev else None,
                 }
             )
@@ -533,12 +536,17 @@ def create_app(
                     )
                 else:
                     run_id = str(uuid.uuid4())
+                    squad_ids = {p.id for p in bundle.snapshot.players}
+                    squad_intel_snapshot = [
+                        item for item in cached_intel_items if item.player_id in squad_ids
+                    ]
                     db.save_decision_run(
                         run_id,
                         bundle.snapshot,
                         result,
                         user_constraints=req.user_constraints,
                         pasted_news=req.pasted_news,
+                        intel_snapshot=squad_intel_snapshot,
                     )
                     yield _format_sse(
                         "final",

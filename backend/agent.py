@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal, Protocol
 
@@ -16,6 +18,7 @@ from backend.tools import FPLToolbox, OPENAI_TOOLS_SCHEMA
 
 MAX_AGENT_STEPS = 8
 MAX_GUARDRAIL_RETRIES = 2
+PROMPT_BASE_VERSION = "v2.2"
 
 SYSTEM_PROMPT = """你是 **One Move** 的 FPL（Fantasy Premier League）赛前决策大脑。你的职责是基于球队当前档案、确定性工具结果与用户约束，给出**逻辑自洽、100% 规则合法**的本周最优行动建议。
 
@@ -134,6 +137,33 @@ class TraceStep(BaseModel):
     result_summary: dict[str, Any] | None = None
 
 
+class TokenUsage(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
+def get_prompt_version(prompt_text: str = SYSTEM_PROMPT) -> str:
+    """Return semantic base version + 6-char SHA-256 fingerprint of SYSTEM_PROMPT."""
+    digest = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:6]
+    return f"{PROMPT_BASE_VERSION}#{digest}"
+
+
+def _accumulate_usage(acc: TokenUsage, usage: TokenUsage | None) -> None:
+    if usage is None:
+        return
+    acc.prompt_tokens += max(0, int(usage.prompt_tokens))
+    acc.completion_tokens += max(0, int(usage.completion_tokens))
+    acc.total_tokens += max(0, int(usage.total_tokens))
+
+
+def _resolve_client_model_name(client: Any) -> str:
+    model = getattr(client, "model", None)
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    return ""
+
+
 class AgentRunResult(BaseModel):
     status: Literal["ok", "conflict", "error"]
     mode: IntentMode = "decision"
@@ -144,6 +174,10 @@ class AgentRunResult(BaseModel):
     oos_reply: str | None = None
     reasoning_trace: list[TraceStep] = Field(default_factory=list)
     error_message: str | None = None
+    model_name: str = ""
+    prompt_version: str = ""
+    latency_ms: int = 0
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +196,8 @@ class ToolCallRequest:
 class LLMResponse:
     content: str | None
     tool_calls: list[ToolCallRequest]
+    usage: TokenUsage | None = None
+    model: str | None = None
 
 
 class LLMClientError(Exception):
@@ -241,7 +277,24 @@ class OpenAICompatibleClient:
                 args = {"__invalid_json__": tc.function.arguments}
             calls.append(ToolCallRequest(id=tc.id, name=tc.function.name, arguments=args))
 
-        return LLMResponse(content=msg.content, tool_calls=calls)
+        usage_obj = getattr(resp, "usage", None)
+        usage: TokenUsage | None = None
+        if usage_obj is not None:
+            p_tok = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
+            c_tok = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+            t_tok = int(getattr(usage_obj, "total_tokens", 0) or (p_tok + c_tok))
+            usage = TokenUsage(
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                total_tokens=t_tok,
+            )
+        resp_model = getattr(resp, "model", None) or self.model
+        return LLMResponse(
+            content=msg.content,
+            tool_calls=calls,
+            usage=usage,
+            model=resp_model,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -525,6 +578,9 @@ async def run_decision_agent(
     on_event: EventCallback | None = None,
 ) -> AgentRunResult:
     """Run the bounded native Tool-Calling loop with deterministic guardrails."""
+    started = time.perf_counter()
+    prompt_ver = get_prompt_version()
+    token_acc = TokenUsage()
     trace: list[TraceStep] = []
 
     try:
@@ -533,8 +589,16 @@ async def run_decision_agent(
         err_step = TraceStep(step=0, event_type="error", message=exc.message)
         trace.append(err_step)
         await _emit(on_event, err_step)
-        return AgentRunResult(status="error", reasoning_trace=trace, error_message=exc.message)
+        return AgentRunResult(
+            status="error",
+            reasoning_trace=trace,
+            error_message=exc.message,
+            prompt_version=prompt_ver,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            token_usage=token_acc,
+        )
 
+    resolved_model = _resolve_client_model_name(client)
     intel_by_id = {item.player_id: item for item in (intel_items or [])}
     toolbox = FPLToolbox(bundle, intel_by_player_id=intel_by_id)
     messages: list[dict[str, Any]] = [
@@ -587,7 +651,19 @@ async def run_decision_agent(
             err_step = TraceStep(step=step_idx, event_type="error", message=exc.message)
             trace.append(err_step)
             await _emit(on_event, err_step)
-            return AgentRunResult(status="error", reasoning_trace=trace, error_message=exc.message)
+            return AgentRunResult(
+                status="error",
+                reasoning_trace=trace,
+                error_message=exc.message,
+                model_name=resolved_model,
+                prompt_version=prompt_ver,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                token_usage=token_acc,
+            )
+
+        _accumulate_usage(token_acc, response.usage)
+        if response.model:
+            resolved_model = response.model
 
         if response.tool_calls:
             # Append assistant tool_calls message
@@ -669,6 +745,10 @@ async def run_decision_agent(
                 recommendation=payload,
                 validated_move_detail=matched_detail,
                 reasoning_trace=trace,
+                model_name=resolved_model,
+                prompt_version=prompt_ver,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                token_usage=token_acc,
             )
 
         # Guardrail rejected output
@@ -690,13 +770,29 @@ async def run_decision_agent(
         err_step = TraceStep(step=step_idx, event_type="error", message=fuse_msg)
         trace.append(err_step)
         await _emit(on_event, err_step)
-        return AgentRunResult(status="error", reasoning_trace=trace, error_message=fuse_msg)
+        return AgentRunResult(
+            status="error",
+            reasoning_trace=trace,
+            error_message=fuse_msg,
+            model_name=resolved_model,
+            prompt_version=prompt_ver,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            token_usage=token_acc,
+        )
 
     limit_msg = f"AI 本次推理步数超过上限（{MAX_AGENT_STEPS} 步），已强制熔断，请重试。"
     err_step = TraceStep(step=MAX_AGENT_STEPS, event_type="error", message=limit_msg)
     trace.append(err_step)
     await _emit(on_event, err_step)
-    return AgentRunResult(status="error", reasoning_trace=trace, error_message=limit_msg)
+    return AgentRunResult(
+        status="error",
+        reasoning_trace=trace,
+        error_message=limit_msg,
+        model_name=resolved_model,
+        prompt_version=prompt_ver,
+        latency_ms=int((time.perf_counter() - started) * 1000),
+        token_usage=token_acc,
+    )
 
 
 # ---------------------------------------------------------------------------

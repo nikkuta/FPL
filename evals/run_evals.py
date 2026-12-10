@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -27,6 +28,11 @@ class CaseScore:
     tool_discipline_ok: bool
     intent_ok: bool
     detail: str = ""
+    model_name: str = ""
+    latency_ms: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
 
 
 def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
@@ -153,6 +159,18 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
             and pm.action_type == "transfer_1"
             and pm.in_ids == [18]
         )
+    elif rule == "large_pool_clean_mid_pick":
+        trap_ids = {50, 51, 57, 64}  # Martinelli(ARS 4th), Trossard(rot), Neto(50% inj), Barnes(rot)
+        intent_ok = (
+            result.status == "ok"
+            and constraint_ok
+            and pm is not None
+            and pm.action_type == "transfer_1"
+            and 12 in pm.out_ids
+            and len(pm.in_ids) == 1
+            and pm.in_ids[0] not in trap_ids
+            and pm.in_ids[0] in {18, 55, 60, 72}
+        )
 
     detail = result.error_message or (
         pm.headline if pm else (result.recommendation.conflict_info.conflict_reason if result.recommendation and result.recommendation.conflict_info else "")
@@ -168,6 +186,11 @@ def score_case(case: EvalCase, result: AgentRunResult) -> CaseScore:
         tool_discipline_ok=tool_discipline_ok,
         intent_ok=intent_ok,
         detail=detail,
+        model_name=result.model_name,
+        latency_ms=result.latency_ms,
+        prompt_tokens=result.token_usage.prompt_tokens,
+        completion_tokens=result.token_usage.completion_tokens,
+        total_tokens=result.token_usage.total_tokens,
     )
 
 
@@ -444,26 +467,50 @@ def _mock_client_for_case(case: EvalCase) -> LLMClient:
             LLMResponse(json.dumps(out, ensure_ascii=False), []),
         ])
 
-    # eval_13_fixture_swing_trap
+    if cid == "eval_13_fixture_swing_trap":
+        out = {
+            "status": "ok",
+            "diagnosis": ["Iroegbunam 伤停，Palmer 未来 3 轮赛程恶化，Gordon 后 3 轮赛程转好"],
+            "primary_move": {
+                "action_type": "transfer_1",
+                "out_ids": [12],
+                "in_ids": [18],
+                "new_bank": 4.2,
+                "remaining_ft": 0,
+                "hit_points": 0,
+                "captain_name": "Saka",
+                "vice_captain_name": "Gabriel",
+                "headline": "避开赛程陷阱，卖掉 Iroegbunam 买进 Gordon",
+                "reason_summary": "虽然 Palmer 本轮赛程轻松，但后 3 轮赛程恶化；Gordon 后 3 轮连遇弱旅且 3 轮滚动分领先，综合更稳。",
+            },
+        }
+        return FakeLLMClient([
+            LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+            LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "transfer_1", "out_ids": [12], "in_ids": [18]})]),
+            LLMResponse(json.dumps(out, ensure_ascii=False), []),
+        ])
+
+    # eval_14_large_pool_value_pick
     out = {
         "status": "ok",
-        "diagnosis": ["Iroegbunam 伤停，Palmer 未来 3 轮赛程恶化，Gordon 后 3 轮赛程转好"],
+        "diagnosis": ["Iroegbunam 伤停，可用中场预算 £7.6m，需避开 ARS 同队满员与轻伤干扰项"],
         "primary_move": {
             "action_type": "transfer_1",
             "out_ids": [12],
             "in_ids": [18],
-            "new_bank": 4.2,
+            "new_bank": 0.4,
             "remaining_ft": 0,
             "hit_points": 0,
-            "captain_name": "Saka",
-            "vice_captain_name": "Gabriel",
-            "headline": "避开赛程陷阱，卖掉 Iroegbunam 买进 Gordon",
-            "reason_summary": "虽然 Palmer 本轮赛程轻松，但后 3 轮赛程恶化；Gordon 后 3 轮连遇弱旅且 3 轮滚动分领先，综合更稳。",
+            "captain_name": "Salah",
+            "vice_captain_name": "Saka",
+            "headline": "大池排雷：卖掉 Iroegbunam 买进 Gordon",
+            "reason_summary": "避开同队满员的 Martinelli 与轻伤存疑的 Neto，Gordon 健康且近况领先，余 £0.4m。",
         },
     }
     return FakeLLMClient([
         LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
-        LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "transfer_1", "out_ids": [12], "in_ids": [18]})]),
+        LLMResponse(None, [ToolCallRequest("2", "search_transfer_candidates", {"position": "MID", "max_price": 7.6})]),
+        LLMResponse(None, [ToolCallRequest("3", "simulate_and_validate_move", {"action_type": "transfer_1", "out_ids": [12], "in_ids": [18]})]),
         LLMResponse(json.dumps(out, ensure_ascii=False), []),
     ])
 
@@ -502,6 +549,22 @@ async def run_all_evals(
         scores.append(score_case(case, result))
 
     total = len(scores)
+    anti_pairs = [
+        (c, s) for c, s in zip(cases, scores) if c.expected_rule.startswith("anti_sycophancy")
+    ]
+    anti_sycophancy_rate = (
+        round(sum(s.intent_ok for _, s in anti_pairs) / len(anti_pairs), 4)
+        if anti_pairs
+        else None
+    )
+    latencies = sorted(s.latency_ms for s in scores)
+    total_duration_ms = sum(latencies)
+    p95_idx = min(total - 1, max(0, math.ceil(0.95 * total) - 1))
+    p95_latency_ms = latencies[p95_idx] if latencies else 0
+    total_prompt_tokens = sum(s.prompt_tokens for s in scores)
+    total_completion_tokens = sum(s.completion_tokens for s in scores)
+    total_tokens = sum(s.total_tokens for s in scores)
+
     summary = {
         "mode": mode,
         "total_cases": total,
@@ -509,6 +572,14 @@ async def run_all_evals(
         "first_pass_guardrail_rate": round(sum(s.first_pass_ok for s in scores) / total, 4),
         "tool_discipline_rate": round(sum(s.tool_discipline_ok for s in scores) / total, 4),
         "decision_intent_accuracy": round(sum(s.intent_ok for s in scores) / total, 4),
+        "anti_sycophancy_rate": anti_sycophancy_rate,
+        "total_duration_ms": total_duration_ms,
+        "avg_latency_ms": round(total_duration_ms / total, 1),
+        "p95_latency_ms": p95_latency_ms,
+        "total_prompt_tokens": total_prompt_tokens,
+        "total_completion_tokens": total_completion_tokens,
+        "total_tokens": total_tokens,
+        "avg_tokens_per_case": round(total_tokens / total, 1),
         "cases": [asdict(s) for s in scores],
     }
     return summary
@@ -540,10 +611,22 @@ def main() -> None:
     print(f"First-Pass Guardrail     : {report['first_pass_guardrail_rate']*100:.1f}%")
     print(f"Tool Discipline          : {report['tool_discipline_rate']*100:.1f}%")
     print(f"Decision Intent Accuracy : {report['decision_intent_accuracy']*100:.1f}%")
-    print("-" * 60)
+    if report["anti_sycophancy_rate"] is not None:
+        print(f"Anti-Sycophancy Rate     : {report['anti_sycophancy_rate']*100:.1f}%")
+    print(
+        f"Latency (Avg / P95 / Sum): {report['avg_latency_ms']}ms / "
+        f"{report['p95_latency_ms']}ms / {report['total_duration_ms']}ms"
+    )
+    print(
+        f"Tokens (Total / Avg)     : {report['total_tokens']} "
+        f"(prompt={report['total_prompt_tokens']}, comp={report['total_completion_tokens']}) "
+        f"| avg={report['avg_tokens_per_case']}"
+    )
+    print("-" * 76)
     for c in report["cases"]:
         marks = f"C:{'OK' if c['constraint_ok'] else 'FAIL'} G:{'OK' if c['first_pass_ok'] else 'FAIL'} T:{'OK' if c['tool_discipline_ok'] else 'FAIL'} I:{'OK' if c['intent_ok'] else 'FAIL'}"
-        print(f"[{c['tier']}] {c['case_id']:26s} | {marks} | {c['detail']}")
+        perf = f"{c['latency_ms']}ms/{c['total_tokens']}tok"
+        print(f"[{c['tier']}] {c['case_id']:26s} | {marks} | {perf:14s} | {c['detail']}")
 
 
 if __name__ == "__main__":

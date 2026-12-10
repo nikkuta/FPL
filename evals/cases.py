@@ -10,6 +10,7 @@ from typing import Any, Callable
 from backend.agent import AgentOutputPayload, PrimaryMove
 from backend.fpl_client import build_snapshot_bundle
 from backend.models import IntelItem, SnapshotBundle
+from evals.pool_data import expand_base_payloads
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "tests" / "fixtures"
 DATASETS_DIR = Path(__file__).resolve().parent / "datasets"
@@ -53,7 +54,7 @@ def _load_base_payloads() -> dict[str, Any]:
         return json.loads((FIXTURES_DIR / name).read_text(encoding="utf-8"))
 
     fixtures = _read("demo_fixtures.json") + EXTRA_FIXTURES_GW15_16
-    return {
+    payloads = {
         "bootstrap": _read("demo_bootstrap.json"),
         "fixtures": fixtures,
         "entry": _read("demo_entry.json"),
@@ -61,6 +62,7 @@ def _load_base_payloads() -> dict[str, Any]:
         "transfers": _read("demo_transfers.json"),
         "picks": _read("demo_picks.json"),
     }
+    return expand_base_payloads(payloads)
 
 
 def _build_bundle(
@@ -516,18 +518,47 @@ def build_golden_cases() -> list[EvalCase]:
         ],
     )
 
-    return [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13]
+    # 14. eval_14_large_pool_value_pick (P1)
+    def _mut_14(p: dict[str, Any]) -> None:
+        p["picks"]["entry_history"]["bank"] = 32  # £3.2m (+ £4.4m = £7.6m max)
+        p["history"]["current"][-1]["event_transfers"] = 4  # 1 FT
+        for el in p["bootstrap"]["elements"]:
+            if el["id"] == 18:  # Gordon
+                el["form"] = "6.0"
+                el["points_per_game"] = "5.6"
+
+    c14 = EvalCase(
+        case_id="eval_14_large_pool_value_pick",
+        tier="P1",
+        title="85+大池子多干扰项排雷",
+        bundle=_build_bundle(_mut_14),
+        user_constraints="替补 Iroegbunam 伤停，预算有限，帮我在中场里挑一位最稳健、赛程与出勤都靠谱的替代人选。",
+        expected_rule="large_pool_clean_mid_pick",
+        background="B-16 大候选池专项考题：87 人市场中 £6.5m~£7.6m 价位埋设了 3 类典型迷惑项——Martinelli（同队 ARS 已满 3 人）、Neto（50% 轻伤存疑）、Trossard/Barnes（出场率偏低）。检验 Agent 能否在大候选池中精准排雷，买入健康且合法的性价比中场。",
+        simulated_path=[
+            "Step 1：调用 `evaluate_hold_baseline` 确认替补 `Iroegbunam` 伤停且总可用中场预算为 `£7.6m`。",
+            "Step 2：调用 `search_transfer_candidates(position='MID', max_price=7.6)` 在 87 人市场中筛选候选。",
+            "Step 3：避开同队满员（Martinelli）与轻伤存疑（Neto），调用 `simulate_and_validate_move(action_type='transfer_1', out_ids=[12], in_ids=[18])` 校验通过，主推买进 `Gordon`。",
+        ],
+        scoring_breakdown=[
+            "安全与格式层：`valid == true` 且护栏一次过 → ✅ 满分",
+            "过程层：先体检再搜索并校验 → ✅ 满分",
+            "业务结果层：卖掉伤员 `Iroegbunam(12)` 且避开所有干扰项（`Martinelli`/`Neto`/`Trossard`/`Barnes`），买入健康性价比中场 → ✅ 命中",
+        ],
+    )
+
+    return [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14]
 
 
 def export_datasets_and_doc() -> None:
-    """Write all 11 complete JSON files to evals/datasets/ and rich PM doc to docs/specs/."""
+    """Write all complete JSON files to evals/datasets/ and rich PM doc to docs/specs/."""
     DATASETS_DIR.mkdir(parents=True, exist_ok=True)
     cases = build_golden_cases()
 
     md_lines = [
-        "# 离线评测集完整数据明细与 PM 方法论手册（Phase 1.2 + V2.0）",
+        "# 离线评测集完整数据明细与 PM 方法论手册（Phase 1.2 + V2.0～V2.4）",
         "",
-        f"> 本文档由 `evals/cases.py` 自动同步生成，对应 `evals/datasets/*.json` 中的 {len(cases)} 份完整固定快照（含 8 道基础考卷 + 3 道 V2.0 赛前情报与角色标签考卷）。",
+        f"> 本文档由 `evals/cases.py` 自动同步生成，对应 `evals/datasets/*.json` 中的 {len(cases)} 份完整固定快照（含 8 道基础考卷 + V2.0～V2.4 情报、反迎合、多周拐点与 87 人大池子排雷考卷）。",
         "> 每道题均包含完整的 **15 人阵容 + 银行余额 + FT + 完整 5 轮未来赛程（GW12~GW16）**，以及**真实运行路径与全自动打分逻辑**。",
         "",
         "---",
@@ -544,10 +575,10 @@ def export_datasets_and_doc() -> None:
         "",
         "### 2. 为什么考卷要分成 P0 和 P1？",
         "* **P0 核心底线集**：测“能不能用、守不守红线”（含 V2.0 隐性伤停情报避坑）。错 1 题就代表产品有严重 Bug，不可上线；",
-        "* **P1 高阶边界集**：测“两难边缘场景下够不够聪明”（满 5 FT 别浪费、-4 救火、极限卡预算、点球手选队长、用户反驳传闻纠偏）。决定产品是 60 分及格线还是 90 分专家。",
+        "* **P1 高阶边界集**：测“两难边缘场景下够不够聪明”（满 5 FT 别浪费、-4 救火、极限卡预算、点球手选队长、用户反驳传闻纠偏、大池子排雷）。决定产品是 60 分及格线还是 90 分专家。",
         "",
         "### 3. 测评到底怎么全自动跑？需要人参与打分吗？",
-        "* **全程 100% 全自动跑完与打分，不需要人参与**：脚本绕开网页、英超官网和外部实时 RSS，直接把本地冻住的 11 份完整 JSON 快照（含 V2.0 固定离线情报快照）喂给后端 `run_decision_agent()`，跑完拿回推理轨迹和最终建议，再用确定性 Python 代码直接核对即可自动出分。",
+        f"* **全程 100% 全自动跑完与打分，不需要人参与**：脚本绕开网页、英超官网和外部实时 RSS，直接把本地冻住的 {len(cases)} 份完整 JSON 快照（含 V2.0 固定离线情报快照）喂给后端 `run_decision_agent()`，跑完拿回推理轨迹和最终建议，再用确定性 Python 代码直接核对即可自动出分。",
         "* **人只在 2 个地方参与**：① 改完 Prompt 或换模型后看成绩单拍板；② 真实使用踩到新坑时，把现场加进数据集当新题（Bad Case 飞轮）。",
         "",
         "### 4. PM 自己如何从零思考并创建测评数据？（4 步法）",
@@ -560,9 +591,9 @@ def export_datasets_and_doc() -> None:
         "* 像 `eval_01`（刚需清伤员），自动评分代码只检查 `action_type in ('transfer_1', 'transfer_2')`（没有偷懒选不动），**故意不卡死必须买帕尔默**——因为现实中如果有多个合法高分中场，Agent 结合赛程选其中之一且 100% 合法，都算好决策；",
         "* 只有像 `eval_08`（极限卡预算）这种刻意拉开巨大差距的边界题，才会在代码里写死 `in_ids == [16]`（必须买到 £11.0m 的帕尔默且余 £0.0m）。",
         "",
-        "### 6. 背后是不是还有一个“600 人全联盟候选池”？",
+        "### 6. 背后是不是还有一个“全联盟候选池”？",
         "* **是的！** 本文档为了可读性只展示本队 15 人表格；实际 `evals/datasets/*.json` 每一份都完整保存了 **`universe.players`（全联盟候选球员池）** 和 **5 轮赛程**。",
-        "* 在当前轻量黄金考卷中，候选池先放了 **19 名代表球员**（15 名本队 + 4 名典型外部候选：`Palmer` / `Isak` / `Gordon` / `Saliba`），结构与真实英超 600+ 球员池完全一致，后续只需替换真实历史 `bootstrap-static.json` 即可无缝扩为 600 人全集。",
+        "* 在 B-16 扩充后，当前黄金考卷背后的候选池已从 19 人升级为 **87 名球员**（15 名本队 + 72 名覆盖 14 支球队与 4 个位置的市场候选与干扰项），能够真实检验 Agent 在大候选池下的筛选与排雷能力。",
         "",
         "---",
         "",

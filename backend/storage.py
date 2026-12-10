@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable, Literal
 import httpx
 from pydantic import BaseModel, Field
 
-from backend.agent import AgentOutputPayload, AgentRunResult, TraceStep
+from backend.agent import AgentOutputPayload, AgentRunResult, TokenUsage, TraceStep
 from backend.fpl_client import FPL_BASE_URL, FPLUpstreamError
 from backend.models import IntelItem, IntelRunMeta, Position, TeamSnapshot
 
@@ -51,6 +51,11 @@ class DecisionRunRecord(BaseModel):
     recommendation: AgentOutputPayload | None = None
     validated_move_detail: dict[str, Any] | None = None
     reasoning_trace: list[TraceStep] = Field(default_factory=list)
+    model_name: str = ""
+    prompt_version: str = ""
+    intel_snapshot: list[IntelItem] = Field(default_factory=list)
+    latency_ms: int = 0
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
     user_action: UserAction = "pending"
     created_at: str
 
@@ -197,6 +202,11 @@ class SQLiteStorage:
                     recommendation_json TEXT,
                     validated_move_json TEXT,
                     reasoning_trace_json TEXT NOT NULL DEFAULT '[]',
+                    model_name TEXT NOT NULL DEFAULT '',
+                    prompt_version TEXT NOT NULL DEFAULT '',
+                    intel_snapshot_json TEXT NOT NULL DEFAULT '[]',
+                    latency_ms INTEGER NOT NULL DEFAULT 0,
+                    token_usage_json TEXT NOT NULL DEFAULT '{}',
                     user_action TEXT NOT NULL DEFAULT 'pending',
                     created_at TEXT NOT NULL
                 );
@@ -256,6 +266,21 @@ class SQLiteStorage:
             }
             if "calibrated_ft_gw" not in cal_cols:
                 conn.execute("ALTER TABLE team_calibrations ADD COLUMN calibrated_ft_gw INTEGER")
+
+            run_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(decision_runs)").fetchall()
+            }
+            if "model_name" not in run_cols:
+                conn.execute("ALTER TABLE decision_runs ADD COLUMN model_name TEXT NOT NULL DEFAULT ''")
+            if "prompt_version" not in run_cols:
+                conn.execute("ALTER TABLE decision_runs ADD COLUMN prompt_version TEXT NOT NULL DEFAULT ''")
+            if "intel_snapshot_json" not in run_cols:
+                conn.execute("ALTER TABLE decision_runs ADD COLUMN intel_snapshot_json TEXT NOT NULL DEFAULT '[]'")
+            if "latency_ms" not in run_cols:
+                conn.execute("ALTER TABLE decision_runs ADD COLUMN latency_ms INTEGER NOT NULL DEFAULT 0")
+            if "token_usage_json" not in run_cols:
+                conn.execute("ALTER TABLE decision_runs ADD COLUMN token_usage_json TEXT NOT NULL DEFAULT '{}'")
 
             rev_cols = {
                 row["name"]
@@ -360,6 +385,7 @@ class SQLiteStorage:
         *,
         user_constraints: str = "",
         pasted_news: str = "",
+        intel_snapshot: list[IntelItem] | None = None,
         user_action: UserAction = "pending",
     ) -> DecisionRunRecord:
         now = _now_iso()
@@ -376,6 +402,10 @@ class SQLiteStorage:
         trace_json = json.dumps(
             [s.model_dump() for s in agent_result.reasoning_trace], ensure_ascii=False
         )
+        intel_json = json.dumps(
+            [item.model_dump() for item in (intel_snapshot or [])], ensure_ascii=False
+        )
+        usage_json = agent_result.token_usage.model_dump_json()
 
         with self._connect() as conn:
             conn.execute(
@@ -383,9 +413,10 @@ class SQLiteStorage:
                 INSERT INTO decision_runs (
                     run_id, team_id, gw, snapshot_json, user_constraints, pasted_news,
                     recommendation_json, validated_move_json, reasoning_trace_json,
+                    model_name, prompt_version, intel_snapshot_json, latency_ms, token_usage_json,
                     user_action, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     snapshot_json = excluded.snapshot_json,
                     user_constraints = excluded.user_constraints,
@@ -393,6 +424,11 @@ class SQLiteStorage:
                     recommendation_json = excluded.recommendation_json,
                     validated_move_json = excluded.validated_move_json,
                     reasoning_trace_json = excluded.reasoning_trace_json,
+                    model_name = excluded.model_name,
+                    prompt_version = excluded.prompt_version,
+                    intel_snapshot_json = excluded.intel_snapshot_json,
+                    latency_ms = excluded.latency_ms,
+                    token_usage_json = excluded.token_usage_json,
                     user_action = excluded.user_action
                 """,
                 (
@@ -405,6 +441,11 @@ class SQLiteStorage:
                     rec_json,
                     val_json,
                     trace_json,
+                    agent_result.model_name,
+                    agent_result.prompt_version,
+                    intel_json,
+                    int(agent_result.latency_ms),
+                    usage_json,
                     user_action,
                     now,
                 ),
@@ -415,6 +456,8 @@ class SQLiteStorage:
         rec_raw = row["recommendation_json"]
         val_raw = row["validated_move_json"]
         trace_raw = json.loads(row["reasoning_trace_json"] or "[]")
+        intel_raw = json.loads(row["intel_snapshot_json"] or "[]")
+        usage_raw = row["token_usage_json"] or "{}"
         return DecisionRunRecord(
             run_id=row["run_id"],
             team_id=int(row["team_id"]),
@@ -425,6 +468,11 @@ class SQLiteStorage:
             recommendation=AgentOutputPayload.model_validate_json(rec_raw) if rec_raw else None,
             validated_move_detail=json.loads(val_raw) if val_raw else None,
             reasoning_trace=[TraceStep.model_validate(item) for item in trace_raw],
+            model_name=row["model_name"] or "",
+            prompt_version=row["prompt_version"] or "",
+            intel_snapshot=[IntelItem.model_validate(item) for item in intel_raw],
+            latency_ms=int(row["latency_ms"] or 0),
+            token_usage=TokenUsage.model_validate_json(usage_raw),
             user_action=row["user_action"],
             created_at=row["created_at"],
         )

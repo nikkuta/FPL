@@ -603,4 +603,80 @@ def test_v21_chat_explain_routing_isolation_and_memory() -> None:
     assert "先帮我体检" in user_msg_content
 
 
+def test_prompt_version_and_token_accumulation() -> None:
+    from backend.agent import PROMPT_BASE_VERSION, TokenUsage, get_prompt_version
+
+    v1 = get_prompt_version()
+    v2 = get_prompt_version("different prompt text")
+    assert v1.startswith(f"{PROMPT_BASE_VERSION}#")
+    assert len(v1.split("#")[1]) == 6
+    assert v1 != v2
+
+    bundle = load_demo_snapshot()
+    fake = FakeLLMClient(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[ToolCallRequest(id="c1", name="evaluate_hold_baseline", arguments={})],
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+                model="deepseek-flash",
+            ),
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c2",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]},
+                    )
+                ],
+                usage=TokenUsage(prompt_tokens=200, completion_tokens=30, total_tokens=230),
+                model="deepseek-flash",
+            ),
+            LLMResponse(
+                content=_valid_palmer_json(),
+                tool_calls=[],
+                usage=TokenUsage(prompt_tokens=300, completion_tokens=50, total_tokens=350),
+                model="deepseek-flash",
+            ),
+        ]
+    )
+    res = asyncio.run(run_decision_agent(bundle, llm_client=fake))
+    assert res.status == "ok"
+    assert res.model_name == "deepseek-flash"
+    assert res.prompt_version == v1
+    assert res.latency_ms >= 0
+    assert res.token_usage.prompt_tokens == 600
+    assert res.token_usage.completion_tokens == 100
+    assert res.token_usage.total_tokens == 700
+
+
+def test_token_accumulation_when_usage_missing() -> None:
+    bundle = load_demo_snapshot()
+    fake = FakeLLMClient(
+        [
+            LLMResponse(
+                content=None,
+                tool_calls=[ToolCallRequest(id="c1", name="evaluate_hold_baseline", arguments={})],
+            ),
+            LLMResponse(
+                content=None,
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c2",
+                        name="simulate_and_validate_move",
+                        arguments={"action_type": "transfer_1", "out_ids": [12], "in_ids": [16]},
+                    )
+                ],
+            ),
+            LLMResponse(content=_valid_palmer_json(), tool_calls=[]),
+        ]
+    )
+    res = asyncio.run(run_decision_agent(bundle, llm_client=fake))
+    assert res.status == "ok"
+    assert res.token_usage.prompt_tokens == 0
+    assert res.token_usage.completion_tokens == 0
+    assert res.token_usage.total_tokens == 0
+
+
 

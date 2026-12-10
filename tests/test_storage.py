@@ -450,3 +450,69 @@ def test_intel_incremental_upsert_latest_wins_and_72h_retention(tmp_path: Path) 
     assert {i.player_id for i in active_gw15} == {8, 14}
 
 
+def test_decision_run_audit_trail_persistence_and_migration(tmp_path: Path) -> None:
+    import sqlite3
+    from backend.agent import TokenUsage
+    from backend.models import IntelItem
+
+    db_path = tmp_path / "audit.db"
+    # Simulate legacy DB created without B-23 columns
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE decision_runs (
+                run_id TEXT PRIMARY KEY,
+                team_id INTEGER NOT NULL,
+                gw INTEGER NOT NULL,
+                snapshot_json TEXT NOT NULL,
+                user_constraints TEXT NOT NULL DEFAULT '',
+                pasted_news TEXT NOT NULL DEFAULT '',
+                recommendation_json TEXT,
+                validated_move_json TEXT,
+                reasoning_trace_json TEXT NOT NULL DEFAULT '[]',
+                user_action TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+    bundle = load_demo_snapshot()
+    db = SQLiteStorage(db_path)
+
+    intel = IntelItem(
+        gw=bundle.snapshot.gw,
+        player_id=9,
+        player_name="Salah",
+        team="LIV",
+        signal_type="injury",
+        risk_level="high",
+        summary_zh="赛前缺席合练",
+        evidence_snippet="Salah missed training.",
+        source_name="Sky Sports",
+        article_title="Liverpool team news",
+        article_url="https://www.skysports.com/football/news/2",
+        published_at="2026-12-05T10:00:00Z",
+        confidence="high",
+    )
+    res = AgentRunResult(
+        status="ok",
+        model_name="deepseek-flash",
+        prompt_version="v2.2#abc123",
+        latency_ms=1450,
+        token_usage=TokenUsage(prompt_tokens=800, completion_tokens=150, total_tokens=950),
+    )
+
+    saved = db.save_decision_run(
+        "run-audit-1",
+        bundle.snapshot,
+        res,
+        intel_snapshot=[intel],
+    )
+    assert saved.model_name == "deepseek-flash"
+    assert saved.prompt_version == "v2.2#abc123"
+    assert saved.latency_ms == 1450
+    assert saved.token_usage.total_tokens == 950
+    assert len(saved.intel_snapshot) == 1
+    assert saved.intel_snapshot[0].player_name == "Salah"
+
+

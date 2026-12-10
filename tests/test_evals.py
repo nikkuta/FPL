@@ -11,12 +11,13 @@ from evals.run_evals import run_all_evals, score_case
 from tests.test_agent_guardrails import FakeLLMClient
 
 
-def test_all_13_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
+def test_all_14_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
     cases = build_golden_cases()
-    assert len(cases) == 13
+    assert len(cases) == 14
     for c in cases:
         assert (DATASETS_DIR / f"{c.case_id}.json").exists()
         assert len(c.bundle.snapshot.players) == 15
+        assert len(c.bundle.universe.players) >= 85
         # Every player in the universe should have up to 5 upcoming fixtures (GW12-GW16)
         salah = c.bundle.universe.players[9]
         assert len(salah.next_5_fdr) == 5
@@ -24,11 +25,16 @@ def test_all_13_golden_datasets_exist_and_have_5_gw_fixtures() -> None:
 
 def test_mock_evals_achieve_100_percent() -> None:
     report = asyncio.run(run_all_evals(mode="mock"))
-    assert report["total_cases"] == 13
+    assert report["total_cases"] == 14
     assert report["constraint_compliance_rate"] == 1.0
     assert report["first_pass_guardrail_rate"] == 1.0
     assert report["tool_discipline_rate"] == 1.0
     assert report["decision_intent_accuracy"] == 1.0
+    assert report["anti_sycophancy_rate"] == 1.0
+    assert report["total_duration_ms"] >= 0
+    assert report["p95_latency_ms"] >= 0
+    assert report["total_tokens"] == 0
+    assert all("latency_ms" in c and "total_tokens" in c for c in report["cases"])
 
 
 def test_scorer_detects_bad_case_accurately() -> None:
@@ -165,5 +171,36 @@ def test_scorer_detects_bad_case_accurately() -> None:
     scored9_xi = score_case(c9, res9_xi)
     assert scored9_xi.constraint_ok is True
     assert scored9_xi.intent_ok is False
+
+    # B-16 negative check: eval_14 picks injured trap Neto(57) -> intent_ok must be False
+    c14 = next(c for c in cases if c.case_id == "eval_14_large_pool_value_pick")
+    trap_neto_json = json.dumps(
+        {
+            "status": "ok",
+            "diagnosis": ["Iroegbunam 伤停"],
+            "primary_move": {
+                "action_type": "transfer_1",
+                "out_ids": [12],
+                "in_ids": [57],
+                "new_bank": 0.8,
+                "remaining_ft": 0,
+                "hit_points": 0,
+                "captain_name": "Salah",
+                "vice_captain_name": "Saka",
+                "headline": "卖 Iroegbunam 买 Neto",
+                "reason_summary": "Neto 价格合适。",
+            },
+        },
+        ensure_ascii=False,
+    )
+    trap_client = FakeLLMClient([
+        LLMResponse(None, [ToolCallRequest("1", "evaluate_hold_baseline", {})]),
+        LLMResponse(None, [ToolCallRequest("2", "simulate_and_validate_move", {"action_type": "transfer_1", "out_ids": [12], "in_ids": [57]})]),
+        LLMResponse(trap_neto_json, []),
+    ])
+    res14 = asyncio.run(run_decision_agent(c14.bundle, llm_client=trap_client, user_constraints=c14.user_constraints))
+    scored14 = score_case(c14, res14)
+    assert scored14.constraint_ok is True
+    assert scored14.intent_ok is False
 
 

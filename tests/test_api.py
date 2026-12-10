@@ -292,6 +292,7 @@ def test_dotenv_loader_and_per_gw_history_dedup_and_latest_run(tmp_path: Path, m
     assert len(s2["history"]) == 1
     assert s2["history"][0]["run_id"] == run_id_1
     assert s2["history"][0]["user_action"] == "adopted_hold"
+    assert isinstance(s2["history"][0]["alternatives"], list)
 
 
 def test_v15_sse_oos_and_fast_qa_do_not_persist_to_db(tmp_path: Path) -> None:

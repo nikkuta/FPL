@@ -944,10 +944,37 @@
       padding: 12px 14px;
       margin-bottom: 10px;
       display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .history-card-top {
+      display: flex;
       justify-content: space-between;
       align-items: center;
       gap: 12px;
       flex-wrap: wrap;
+      width: 100%;
+    }
+    .history-alts {
+      width: 100%;
+      border-top: 1px dashed var(--border);
+      padding-top: 8px;
+      font-size: 13px;
+    }
+    .history-alts summary {
+      cursor: pointer;
+      color: var(--muted);
+      user-select: none;
+      font-weight: 500;
+    }
+    .history-alts summary:hover { color: var(--text); }
+    .history-alt-item {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: rgba(15, 23, 42, 0.45);
+      border: 1px solid var(--border);
+      line-height: 1.5;
     }
     .empty-state {
       flex: 1;
@@ -2475,15 +2502,34 @@
               <select id="tag-${item.run_id}">${optsHtml}</select>
               <button onclick="manualReview('${item.run_id}')">${rev ? '更新复盘' : '立即复盘'}</button>
             </div>`;
+        const alts = Array.isArray(item.alternatives) ? item.alternatives : [];
+        const altsHtml = alts.length
+          ? `
+            <details class="history-alts">
+              <summary>查看当时备选方案（${alts.length} 个）</summary>
+              ${alts.map(alt => `
+                <div class="history-alt-item">
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:4px;">
+                    <span class="badge">${escapeHtml(ACTION_LABELS[alt.action_type] || alt.action_type || '备选')}</span>
+                    <strong>${escapeHtml(alt.summary || '')}</strong>
+                  </div>
+                  <div class="muted">当时不选原因：${escapeHtml(alt.why_not_primary || '未说明')}</div>
+                </div>
+              `).join('')}
+            </details>`
+          : '';
         return `
           <div class="history-card">
-            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-              <strong>GW${item.gw}</strong>
-              <span>${escapeHtml(item.headline)}</span>
-              <span class="badge">${escapeHtml(USER_ACTION_LABELS[item.user_action] || item.user_action)}</span>
-              ${rev ? `<span class="badge ok">实际 ${rev.actual_points}分 ｜ 不动 ${rev.hold_baseline_points}分（${rev.delta >= 0 ? '+' : ''}${rev.delta}）${(rev.gw_average_points != null && rev.delta_vs_average != null) ? ` ｜ 全服均分 ${rev.gw_average_points}分（${rev.delta_vs_average >= 0 ? '+' : ''}${rev.delta_vs_average}）` : ''}</span>` : ''}
+            <div class="history-card-top">
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <strong>GW${item.gw}</strong>
+                <span>${escapeHtml(item.headline)}</span>
+                <span class="badge">${escapeHtml(USER_ACTION_LABELS[item.user_action] || item.user_action)}</span>
+                ${rev ? `<span class="badge ok">实际 ${rev.actual_points}分 ｜ 不动 ${rev.hold_baseline_points}分（${rev.delta >= 0 ? '+' : ''}${rev.delta}）${(rev.gw_average_points != null && rev.delta_vs_average != null) ? ` ｜ 全服均分 ${rev.gw_average_points}分（${rev.delta_vs_average >= 0 ? '+' : ''}${rev.delta_vs_average}）` : ''}</span>` : ''}
+              </div>
+              ${rightControls}
             </div>
-            ${rightControls}
+            ${altsHtml}
           </div>`;
       }).join('');
     }
