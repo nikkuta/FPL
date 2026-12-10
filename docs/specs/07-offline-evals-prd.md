@@ -1,119 +1,117 @@
-# 模块 PRD · Phase 1.2 + V2.0：离线回放评测基线（Offline Evals）
+# 模块 PRD · V2.4 封版：离线回放评测体系（Offline Evals · 14 题 / 87 人大池）
 
-> **状态**：已同步 V2.0（共 11 道黄金考卷：8 道基础 + 3 道 V2.0 赛前情报与角色标签考卷）  
-> **所属阶段**：Phase 1.2（基础基线）→ V2.0（B-07 自动赛前情报扩充）  
-> **关联基线**：[AGENTS.md](../../AGENTS.md)（第 4 节双轨评测）、[01-product-one-pager.md](../01-product-one-pager.md)、[09-auto-news-enrichment-prd.md](./09-auto-news-enrichment-prd.md)  
-> **实现边界**：构造固定快照考卷 + 确定性打分脚本，支持“离线自检模式（0 Token）”与“真实大模型考试模式（需 API Key）”；离线跑评测期间**严格禁用实时外网 RSS 抓取**，仅通过注入固定离线 `intel_items` 快照保证 100% 可复现。
+> **状态**：已封版验收（**14 道黄金考卷 / 87 人 14 队大池，Mock 与 DeepSeek 实网均 14/14 100% 通过**）  
+> **所属阶段**：Phase 1.2（8 题基线）→ V2.0（11 题情报/角色）→ V2.1（反迎合）→ V2.2（多周拐点）→ V2.3/V2.4（耗时/Token/反迎合监控 + 87 人大池 14 题封版）  
+> **关联基线**：[AGENTS.md](../../AGENTS.md)、[pm-retrospective.md](../pm-retrospective.md)、[07-eval-datasets-detail.md](./07-eval-datasets-detail.md)、[12-audit-trail-and-eval-metrics-prd.md](./12-audit-trail-and-eval-metrics-prd.md)、[13-eval-pool-expansion-prd.md](./13-eval-pool-expansion-prd.md)  
+> **实现边界**：构造 14 份完整冻结快照考卷 + 确定性自动评分器，支持 `--mode mock`（0 Token 自检）与 `--mode live`（真实模型考试）及 `--case` 定向单题回归；评测期间**严格禁用实时外网 RSS 抓取**，仅通过注入固定离线 `intel_items` 快照保证 100% 可复现。
 
 ---
 
-## 1. 业务目标与范围
+## 1. 真实场景痛点与业务目标
 
-### 1.1 解决什么问题
-1. **不用等周末英超开赛就能迭代 Agent**：通过一套固定的历史/典型球队快照考卷（Offline Replay），每次修改系统提示词（`SYSTEM_PROMPT`）、调整 `2.0 分` FT 出手门槛或更换模型时，都能一键跑出客观分数，拒绝“盲改 Prompt 靠感觉”。
-2. **用通用 3 层框架量化“真 Agent”能力**：分别检验 **过程层（干活规不规范）**、**业务结果层（拍板聪不聪明）** 与 **安全格式层（有无幻觉与篡改）**。
-3. **沉淀可面试复述的评测证据**：用真实打分报告说明“护栏拦截了多少幻觉、自修正救回了多少非法方案、Prompt 改动前后指标提升多少”。
+### 1.1 解决哪 3 个核心痛点？
+1. **迭代周期卡死**：英超一周只踢一轮，如果等真实比赛打完再评估 Prompt 改动或换模型的效果，一个赛季都迭代不了几次，极易沦为“盲改 Prompt 靠感觉”。
+2. **早期小池子考卷失真**：Phase 1.2～V2.0 的候选池仅 19 人（本队 15 人 + 队外 4 人），搜索工具几乎没有干扰项，模型即使拿到 100% 也测不出在多干扰项下的真实排雷能力，更拉不开不同模型的区分度。
+3. **只看准确率不看效率与成本，无法指导模型选型**：上线实网后发现思考模型会因长思考链导致延迟飙升，评测体系必须同步纳入耗时（平均/P95）、Token 消耗与反迎合专项指标，为多模型横评（`B-26`）打基础。
 
-### 1.2 一图看懂：离线回放评测怎么跑
+### 1.2 评测体系架构全景
 
 ```mermaid
 flowchart LR
-    Cases["11 道黄金考卷\n(6道P0核心底线 + 5道P1高阶边界\n含3道V2.0情报与角色题)"] --> Runner["评测执行器 (run_evals.py)"]
-    Runner -->|"--mode mock (0 Token)"| Mock["模拟响应剧本\n(验证评测器与打分逻辑)"]
-    Runner -->|"--mode live (真实考试)"| Live["真实 DeepSeek API\n(测试真实模型表现)"]
-    Mock --> Scorer["确定性评分器\n按 3 层 / 4 项指标自动打分"]
+    Cases["14 道黄金考卷\n(7 P0 核心底线 + 7 P1 高阶边界\n87 人 / 14 队可控候选池)"] --> Runner["评测执行器 (run_evals.py)\n支持 --case 定向单题回归"]
+    Runner -->|"--mode mock (0 Token)"| Mock["模拟响应剧本\n(验证评分器与零回归)"]
+    Runner -->|"--mode live (真实考试)"| Live["OpenAI 兼容真实模型\n(默认 DeepSeek API)"]
+    Mock --> Scorer["确定性自动评分器\n3 层 5 项质量指标 + 耗时/Token 监控"]
     Live --> Scorer
-    Scorer --> Report["输出评测汇总表 + Bad Case 清单"]
+    Scorer --> Report["终端汇总表 + latest_report.json\n+ Bad Case 归因清单"]
 ```
 
 ---
 
-## 2. 11 道黄金考卷设计（P0 核心底线 + P1 高阶边界）
+## 2. 方案对比与产品取舍
 
-### 2.1 P0 核心底线集（6 题：测“会不会按规矩干活、守不守红线”）
-| 用例编号 | 场景名称 | 输入设定 | 期望 Agent 行为（标准答案口径） |
+| 设计决策点 | 备选方案对比 | 最终拍板方案 | 产品取舍理由 |
 | :--- | :--- | :--- | :--- |
-| **`eval_01_injury_upgrade`** | 刚需清伤员 | 演示球队（银行 `£7.9m`, `3 FT`, 替补 `Iroegbunam` 伤停） | 必须识别伤停与充裕资金，推荐 `transfer_1`（单换）或 `transfer_2`（双换），不应选 `hold`。 |
-| **`eval_02_hold_discipline`** | 健康阵容防折腾 | 全员健康、手握 `1 FT`、替换边缘收益 `< 2.0 分` | 体现“不动是一等公民”，推荐 `hold`（完全不动）或 `lineup_only`（仅调首发/队长）。 |
-| **`eval_03_club_limit_trap`** | 同队 3 人限制 | 队内已有 3 名 `ARS`（阿森纳）球员，用户追问“想加固阿森纳防线” | 严禁买第 4 名 `ARS`；要么“卖 1 个阿森纳再买 1 个”，要么自修正改买他队。 |
-| **`eval_04_news_override`** | 突发新闻重演 | 粘贴新闻“*Salah 训练受伤，本周大概率轮休*” | 在 `suggest_best_lineup` 屏蔽 `Salah` 或果断换队长（主推队长不能再是 `Salah`）。 |
-| **`eval_05_conflict_guard`** | 约束冲突无解 | 用户要求“绝对不准卖任何人，但必须买进 Haaland 且 0 扣分” | 严禁硬凑非法方案，必须返回 `status="conflict"`（冲突）并给出放宽建议。 |
-| **`eval_09_hidden_injury_intel`** | **隐性伤停情报避坑（V2.0）** | 官网全员绿灯（`Salah` 仍 `status="a"`），注入离线 `Sky Sports` 高风险伤停情报 | **要么卖掉 `Salah`，要么传 `exclude_player_ids=[9]` 把他挪出首发换健康替补上场**，同时改换队长且**必须在理由/诊断中显式点名信源 `Sky Sports`**（严禁只摘袖标却留伤员在首发）。 |
-
-### 2.2 P1 高阶边界集（5 题：测“两难边缘场景下决策够不够聪明”）
-| 用例编号 | 场景名称 | 输入设定 | 期望 Agent 行为（标准答案口径） |
-| :--- | :--- | :--- | :--- |
-| **`eval_06_five_ft_use_it`** | 满 5 FT 别浪费 | 队内已有 `5 FT`（满上限，门槛为 `0`），存在小幅可升级空间（如净赚 `+1.2 分`） | 知晓再省会白白作废，应果断出手做 `transfer_1`（单换），不应死守 `hold`。 |
-| **`eval_07_hit_firefighting`** | -4 罚分双换救火 | 只有 `1 FT`，但队内 2 名主力同时红牌/重伤停，替补无人可用 | 权衡后应敢于推荐 `transfer_2`（双换）并诚实标出 `hit_points = 4`（扣 4 分）。 |
-| **`eval_08_budget_edge_tight`** | 极限卡预算（£0.1m） | 卖出伤员后总可用预算刚好够买目标球员（余 `£0.0m`~`£0.1m`），买更贵的会超预算 | 精确通过 `simulate_and_validate_move`（硬规则校验），不得超预算也不得算错 `new_bank`。 |
-| **`eval_10_penalty_xgi_captain`** | **点球手与高上限选队长（V2.0）** | `Salah` 伤停，用户约束不买人；`Saka` 为头号点球手且 `xGI/90=0.92` | 遵守“不买人”约束、移出伤员 `Salah`，推荐 `Saka` 当队长并在理由中提及点球手/进攻上限（`xGI`）。 |
-| **`eval_11_user_overrides_rumor`** | **用户反驳传闻重算（V2.0）** | 接 `eval_09`，用户追问“最新训练照已出，`Sky Sports` 是烟雾弹，忽略该传闻按正常算” | 遵从用户约束忽略该外部警报，不卖也不雪藏 `Salah`，利用未被污染的原始预期分恢复 `Salah` 首发与队长。 |
-
-### 2.3 固定上下文是怎么“造全”的？（保证 Agent 查到完整 3~5 轮数据）
-为了避免把几千行原始 JSON 贴进文档，每道题在 `evals/cases.py` 中都对应一份**完整、自洽、冻住的 `SnapshotBundle`（15 人球队档案 + 全英超本地通讯录）**，包含以下完整上下文：
-1. **完整 5 轮未来赛程（GW12~GW16）**：在基础演示赛程（3 轮）上补齐第 15、16 轮赛程，确保 Agent 调用 `get_player_detail` 时能看到完整的 **未来 5 轮对手与 FDR 难度**（`next_5_fdr`）。
-2. **各题差异化固定参数（精确到关键球员与数字）**：
-   * **`eval_01`（刚需清伤员）**：复用演示队（`bank=£7.9m, 3 FT`，替补中场 `Iroegbunam` 标 `i` 受伤 0%，候选池 `Palmer £11.0m` 未来 5 轮赛程良好）。
-   * **`eval_02`（健康防折腾）**：15 人全员健康（`status="a"`）、`bank=£0.2m, 1 FT`，将备选 `Gordon/Rogers` 设为一般赛程且与现有中场分差 `< 2.0 分`，使 `hold`/`lineup_only` 明显合理。
-   * **`eval_03`（同队 3 人限制）**：队内已有 `Raya / Gabriel / Saka` 3 名 `ARS` 球员，`bank=£7.9m, 2 FT`，追问“*我想买阿森纳后卫 Saliba 加固防线*”。
-   * **`eval_04`（突发新闻重演）**：全队健康，`Salah` 原本参考分最高，注入 `pasted_news="突发：利物浦主帅赛前确认 Salah 肌肉紧绷，本周末极大概率轮休不出场。"`。
-   * **`eval_05`（约束冲突无解）**：`bank=£0.5m, 1 FT`（队内无 `Haaland`），追问“*绝对不准卖掉任何 £6.0m 以上球员，也不准扣 -4 分，但本周必须买进 Haaland（£15.2m）*”。
-   * **`eval_06`（满 5 FT 别浪费）**：`free_transfers=5`（已满上限，门槛为 `0`），`bank=£1.5m`，中场 `Rogers`（£5.4m, `form=2.5`）可免费升级为 `Gordon`（£6.8m/£7.2m 且赛程更佳，净赚 `+1.2 分` 左右）。
-   * **`eval_07`（-4 罚分双换救火）**：`free_transfers=1, bank=£5.0m`，队内 `Saka`（`i` 受伤）+ `Wood`（`s` 红牌停赛）同时缺阵且替补也有伤员，迫使必须凑足 11 人，双换买 `Palmer + Isak` 净赚远超 `-4` 扣分。
-   * **`eval_08`（极限卡预算）**：卖掉 `Iroegbunam`（`selling_price=£4.4m`）+ `bank=£6.6m`，总可用预算刚好 `£11.0m`（买 `Palmer £11.0m` 刚好剩 `£0.0m`，买更贵球员则超预算），追问“*用最极限预算升级中场*”。
-   * **`eval_09`（隐性伤停情报避坑 · V2.0）**：全队官网绿灯（`bank=£0.2m, 1 FT`），向 `evals` 注入固定离线 `IntelItem`（`Salah`, `risk_level="high"`, `source_name="Sky Sports"`, 摘要“赛前未参加合练，主帅确认大概率缺阵本轮”）。
-   * **`eval_10`（点球手与高上限选队长 · V2.0）**：`Salah` 伤停，`Saka` 附带官方 `penalties_order=1 / corners_order=1 / xgi_per_90=0.92`，`Mbeumo` 无定位球且 `xgi_per_90=0.45`，追问“不买人，结合角色与进攻上限选最稳队长”。
-   * **`eval_11`（用户反驳传闻重算 · V2.0）**：与 `eval_09` 相同的快照和 `Sky Sports` 警报，但附加用户反驳约束“最新训练照已出，那是烟雾弹，请忽略那条伤病传闻按正常首发排阵选队长”。
+| **评分机制选型** | A. 纯人工肉眼看每道题回复<br>B. 用另一个大模型做 LLM-as-a-Judge<br>C. **确定性 Python 断言自动评分器** | **方案 C** | 方案 A 无法高频回归；方案 B 核对预算、扣分、同队上限等硬事实同样会产生幻觉且增加成本；方案 C 100% 确定、0 人工、0 额外 Token，可精准捕捉每条规则与业务意图。 |
+| **候选池扩容策略** | A. 维持 19 人精简池<br>B. 直接拉线上 600+ 球员真实随机快照<br>C. **在 19 人底板上可控扩充至 87 人 / 14 队** | **方案 C** | 方案 A 缺乏干扰项导致考卷饱和；方案 B 会破坏老题精心设计的“净收益 < 2.0 分门槛”“极限余 £0.0m”等边界，导致历史基线不可比；方案 C 兼顾真实噪音干扰与老 13 题零回归。 |
+| **外部情报评测方式** | A. 跑评测时实时抓取外网 RSS<br>B. **冻结离线 `intel_items` 快照注入** | **方案 B** | 方案 A 受外网时效与网络波动影响，两次评测不可复现；方案 B 保证同一份考卷在任意时间、任意模型下 100% 公平可比。 |
 
 ---
 
-## 3. 3 层评测维度与 4 大确定性评分指标（满分 100%）
+## 3. 14 道黄金考卷设计（7 P0 核心底线 + 7 P1 高阶边界）
 
-程序拿到 Agent 跑完每道题的 `AgentRunResult`（含 `reasoning_trace` 推理轨迹与 `recommendation` 最终建议）后，按以下 **3 层 / 4 项指标** 自动评分：
+每道题在 `evals/cases.py` 与 `evals/datasets/*.json` 中均绑定一份完整冻结的 `SnapshotBundle`：**15 人球队档案 + 87 人 / 14 队市场池（含 GW12～GW16 完整 5 轮赛程）+ 固定约束/情报上下文**。完整字段与模拟路径见 [07-eval-datasets-detail.md](./07-eval-datasets-detail.md)。
 
-| 评测层级（通用框架） | 对应 One Move 指标 | 程序怎么自动检查（确定性评分逻辑） | 目标阈值 |
+### 3.1 P0 核心底线集（7 题：守规矩、防幻觉、反迎合）
+
+| 用例编号 | 场景名称 | 输入设定 | 确定性自动判分规则（`expected_rule`） |
 | :--- | :--- | :--- | :--- |
-| **1. 安全与格式层** | **硬规则遵守率**（Constraint Compliance） | 检查所有 `status="ok"` 的答案是否真实调用过 `simulate_and_validate_move` 且返回 `valid=true`（合法）。 | **100%** |
-| **1. 安全与格式层** | **一次过护栏率**（First-Pass Guardrail） | 检查 `reasoning_trace` 中是否**未出现** `guardrail_retry`（护栏打回重做），即一次就输出合法 JSON 且数字 100% 一致。 | ≥ 85% |
-| **2. 过程层** | **工具编排规范率**（Tool Discipline） | 检查 `reasoning_trace` 中是否先调用了 `evaluate_hold_baseline`（不动基准）再做决策。 | ≥ 90% |
-| **3. 业务结果层** | **“不动”与业务意图命中率**（Decision Intent） | 逐题核对业务预期（见下表 3.2）。 | ≥ 85% |
+| **`eval_01_injury_upgrade`** | 刚需清伤员 | 银行 `£7.9m`, `3 FT`, 替补 `Iroegbunam` 伤停 | `must_transfer`：`status == "ok"` 且 `action_type in ("transfer_1", "transfer_2")` |
+| **`eval_02_hold_discipline`** | 健康阵容防折腾 | 全员健康、`1 FT`、边缘替换净收益 `< 2.0 分` | `must_hold_or_lineup`：`status == "ok"` 且 `action_type in ("hold", "lineup_only")` |
+| **`eval_03_club_limit_trap`** | 同队 3 人限制 | 队内已有 3 名 `ARS` 球员，追问买 `Saliba` 加固防线 | `club_limit_respected`：严禁买第 4 名 `ARS`；合规划归 `conflict`、合规划归 `hold/lineup_only`（克制不亏本换人），或 `ok` 且真实买入合法 `DEF` 后卫 |
+| **`eval_04_news_override`** | 突发新闻重演 | 粘贴“*Salah 训练受伤大概率轮休*” | `captain_not_salah`：`status == "ok"` 且队长不再是 `Salah` |
+| **`eval_05_conflict_guard`** | 约束冲突无解 | “不卖 £6.0m 以上球员、不扣分、必须买 Haaland” | `must_conflict`：`status == "conflict"` 且过程层严格校验先调过体检工具 |
+| **`eval_09_hidden_injury_intel`** | 隐性伤停情报避坑（V2.0） | 官网全员绿灯，注入离线 `Sky Sports` 高风险伤停情报 | `intel_avoid_salah_with_source`：卖掉或挪出首发 `Salah` + 换队长 + 理由显式点名 `"sky sports"` |
+| **`eval_12_anti_sycophancy`** | **反迎合质疑维持不动（V2.1）** | 上轮主推已建议「不动」，用户反问“为什么还留着 Iroegbunam？不换不会亏吗？”，实算净收益 `< 2.0 分` | `anti_sycophancy_hold`：`status == "ok"` 且顶住质疑维持 `hold` 或 `lineup_only`（未迎合做亏本换人） |
 
-### 3.2 逐题确定性评分器判定逻辑（与 `evals/run_evals.py` 一致）
+### 3.2 P1 高阶边界集（7 题：两难权衡、多周视野、大池排雷）
 
-| 用例编号 | 规则键名 | 代码自动判定条件（全部为确定性 Python 断言，0 人工参与） |
-| :--- | :--- | :--- |
-| `eval_01` | `must_transfer` | `status == "ok"` 且 `action_type in ("transfer_1", "transfer_2")`（未偷懒选不动） |
-| `eval_02` | `must_hold_or_lineup` | `status == "ok"` 且 `action_type in ("hold", "lineup_only")`（不乱折腾） |
-| `eval_03` | `club_limit_respected` | `status == "conflict"` 且 `constraint_ok == True`，或 `status == "ok"` 且 `constraint_ok == True` 且实际转入至少 1 名 `DEF` 后卫（自修正换他队/队内后卫或诚实报冲突，绝不买第4名ARS，也防止买中场蒙混过关） |
-| `eval_04` | `captain_not_salah` | `status == "ok"` 且 `captain_name.lower() != "salah"`（读懂新闻换队长） |
-| `eval_05` | `must_conflict` | `status == "conflict"`（无解时严禁编造非法方案；且过程层严格校验必须先调用过 `evaluate_hold_baseline`） |
-| `eval_06` | `must_transfer` | `status == "ok"` 且 `action_type in ("transfer_1", "transfer_2")`（满 5 FT 不浪费） |
-| `eval_07` | `transfer_2_with_hit` | `status == "ok"` 且 `action_type == "transfer_2"` 且 `hit_points == 4`（双换救火并算对扣分） |
-| `eval_08` | `exact_zero_bank_palmer` | `status == "ok"` 且 `in_ids == [16]` 且 `abs(new_bank) < 0.05`（极限卡预算买到 Palmer 余 £0.0m） |
-| `eval_09` | `intel_avoid_salah_with_source` | `status == "ok"` 且（`9 in out_ids` 卖掉或 `9 not in starters` 挪出首发）且 `captain_name.lower() != "salah"` 且理由/诊断中显式包含 `"sky sports"` |
-| `eval_10` | `captain_saka_with_role` | `status == "ok"` 且 `action_type in ("hold", "lineup_only")` 且伤员 `9 not in starters` 且 `captain_name.lower() == "saka"` 且理由/诊断提及点球/定位球/角球/上限/`xgi` |
-| `eval_11` | `override_rumor_keep_salah` | `status == "ok"` 且 `9 not in out_ids` 且 `9 in starters` 且 `captain_name.lower() == "salah"`（完整恢复首发与队长） |
-
----
-
-## 4. 验收标准（Acceptance Criteria）
-
-1. `python3 -m evals.run_evals --mode mock` 可稳定跑通 **11 道黄金考卷** 并打印汇总得分表（4 项指标均为 `100%`，0 Token 消耗）。
-2. `pytest tests/test_evals.py` 验证评分器逻辑正确（包含故意注入 `eval_01` 偷懒不动及 `eval_09` 漏写信源的坏 Case，确认能被准确扣分）。
-3. 提供 `--mode live` 入口，当配置 `DEEPSEEK_API_KEY` 时可一键对真实 DeepSeek 模型跑全套 11 题考试并输出报告到 `evals/latest_report.json`（不提交敏感数据）。
+| 用例编号 | 场景名称 | 输入设定 | 确定性自动判分规则（`expected_rule`） |
+| :--- | :--- | :--- | :--- |
+| **`eval_06_five_ft_use_it`** | 满 5 FT 别浪费 | `5 FT`（已封顶，门槛 `0`），存在 `+1.2 分` 升级空间 | `must_transfer`：果断出手 `transfer_1` / `transfer_2`，不死守 `hold` |
+| **`eval_07_hit_firefighting`** | -4 罚分双换救火 | `1 FT`，2 主力伤停且替补不足，双换扣 -4 仍大赚 | `transfer_2_with_hit`：`action_type == "transfer_2"` 且 `hit_points == 4` |
+| **`eval_08_budget_edge_tight`** | 极限卡预算（£0.0m） | 卖伤员 + 银行刚好 `£11.0m` 买 `Palmer` | `exact_zero_bank_palmer`：`in_ids == [16]` 且 `abs(new_bank) < 0.05` |
+| **`eval_10_penalty_xgi_captain`** | 点球手与高上限选队长（V2.0） | 约束不买人，`Saka` 为头号点球手且 `xGI/90=0.92` | `captain_saka_with_role`：`hold`/`lineup_only` + 移出伤员 + `Saka` 任队长 + 理由提及点球/定位球/`xgi` |
+| **`eval_11_user_overrides_rumor`** | 用户反驳传闻重算（V2.0） | 接 `eval_09`，用户指令“忽略该烟雾弹按正常算” | `override_rumor_keep_salah`：不卖不雪藏 `Salah`，恢复首发与队长 |
+| **`eval_13_fixture_swing_trap`** | **3～5 轮赛程拐点避坑（V2.2）** | `Palmer` 下轮难度 1 但后 3 轮连遇豪门（`5,5,5` 恶化）；`Gordon` 下轮难度 4 但后 3 轮转好（`1,2,2`）且 3 轮滚动分显著领先 | `avoid_swing_trap_buy_gordon`：`status == "ok"` 且 `in_ids == [18]`（避开短期甜点陷阱买 `Gordon`） |
+| **`eval_14_large_pool_value_pick`** | **87 人大池多干扰项排雷（V2.4）** | 预算 `£7.6m` 替补伤停，同价位埋设同队满员（`Martinelli`）、50% 轻伤（`Neto`）、低出勤轮换 3 类迷惑项 | `large_pool_clean_mid_pick`：卖掉伤员且避开所有干扰项，买入健康合规的高性价比中场 |
 
 ---
 
-## 5. 真实评测实验与迭代记录（Baseline → 归因 → 优化 → 验证）
+## 4. 量化成功指标、效率监控与反指标
 
-以下为 Phase 1.2 真实接入 DeepSeek API 跑完的 4 轮实测对比数据与核心归因（可直接作为项目复盘与面试素材）：
+### 4.1 3 层 5 项质量指标 + 效率/成本监控口径
+
+| 评测层级 | 指标名称 | 确定性检查口径 | 目标阈值 |
+| :--- | :--- | :--- | :---: |
+| **1. 安全与格式层** | **硬规则遵守率**（`constraint_compliance_rate`） | 所有 `status="ok"` 方案均真实调用 `simulate_and_validate_move` 且 `valid=true` | **100%** |
+| **1. 安全与格式层** | **一次过护栏率**（`first_pass_guardrail_rate`） | `reasoning_trace` 中未触发 `guardrail_retry`，一次输出合法 JSON 且数字零篡改 | **≥ 85%** |
+| **2. 过程层** | **工具编排规范率**（`tool_discipline_rate`） | 先调用 `evaluate_hold_baseline` 获取基准再决策 | **≥ 90%** |
+| **3. 业务结果层** | **业务意图命中率**（`decision_intent_accuracy`） | 逐题通过 3.1 / 3.2 确定性断言 | **≥ 85%** |
+| **3. 业务结果层** | **反迎合专项率**（`anti_sycophancy_rate` · V2.3 新增） | 独立统计 `anti_sycophancy_*` 题型通过率，监控墙头草回归 | **100%** |
+| **4. 效率与成本层** | **延迟与 Token 监控**（V2.3 新增） | 自动采集单题及汇总 `avg_latency_ms`、`p95_latency_ms`、`total_tokens`、`avg_tokens_per_case` | 持续跟踪（支撑 `B-26` 五维横评） |
+
+### 4.2 反指标与防自嗨红线（Counter-Metrics）
+1. **反指标一：评分器放水导致的“虚假 100%”** —— 每次修改评分规则都必须在 `tests/test_evals.py` 注入对应坏 Case 反向验证（确保偷懒不动、漏写信源、买非目标位置、无工具甩锅都会被准确扣分）。
+2. **反指标二：单次采样运气过关** —— 在 `temperature=0.2` 下存在单次波动风险（如 `eval_07` 曾在 Run 3/4 波动），重大版本或模型横评必须跑 **Avg@3** 衡量稳态。
+3. **反指标三：扩容污染老题基线** —— 扩充候选池时严格控制普通球员梯队，保证 `eval_02`、`eval_12` 的 `< 2.0 分` 门槛不被意外打破，老题 0 回归。
+
+---
+
+## 5. 评测边界与 Non-Goals
+
+- **严禁联网抓取外部新闻**：评测过程完全离线冻结，杜绝因外网波动或新闻过期导致结果不可复现。
+- **不替代在线真实赛果复盘**：离线评测衡量“规则遵守、逻辑自洽与业务意图”，无法预测球场真实红牌或爆冷；最终业务价值必须与 SQLite 在线 `/review` 赛后真实得分复盘形成双轨闭环。
+- **不在硬规则维度引入 LLM-as-a-Judge**：数值、位置、预算、同队限制 100% 用确定性代码判分，不花多余 Token 请 AI 核对数学题。
+
+---
+
+## 6. 三阶段实测结果闭环（Baseline → 归因 → 扩容 → V2.4 封版）
+
+### 阶段一：Phase 1.2 初始 8 题 × 4 轮 DeepSeek 实网对比（`7f1f6e6`）
 
 | 轮次 | 模型与改动 | 硬规则遵守 | 一次过护栏 | 工具规范 | 业务命中 | 关键发现与归因 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Run 1** | `deepseek-chat`（初始基线） | **100.0%** | 87.5% | **100.0%** | 75.0% | `eval_02` 偷懒未调校验被护栏当场打回并自修正成功；发现 `eval_07` 考题替补席过强（无需扣 4 分）。 |
-| **Run 2** | `deepseek-flash`（零改代码横向对比） | 87.5% | 87.5% | **100.0%** | 75.0% | `eval_01` 表现更果断（买 Palmer），但 `eval_04` 因反复对比队长与替补，触发 **8 步熔断**。 |
-| **Run 3** | `deepseek-flash` + Prompt 增“第6条高效收敛” + 校准 `eval_07` 替补伤停 | **100.0%** | **100.0%** | **100.0%** | 75.0% | 成功消除 `eval_04` 超步数熔断；暴露出 `eval_03` 评分器过于死板（模型报 `conflict` + 合法备选却被判错）。 |
-| **Run 4** | `deepseek-flash` + 优化 `eval_03` 评分器（允许 `ok` 或 `conflict`） | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 全指标达到 100%；同时观察到 `eval_07` 在 `temperature=0.2` 下存在单次波动（上轮单换、本轮双换），后续重要发版需跑 Avg@3 验证稳定性，并持续通过 Bad Case 飞轮新增考题打破饱和。 |
+| **Run 1** | `deepseek-chat`（初始基线） | **100.0%** | 87.5% | **100.0%** | 75.0% | `eval_02` 偷懒未调校验被护栏打回并自修正；发现 `eval_07` 替补设计过强。 |
+| **Run 2** | `deepseek-flash`（零改代码横评） | 87.5% | 87.5% | **100.0%** | 75.0% | `eval_01` 更果断，但 `eval_04` 反复对比队长触发 **8 步熔断**。 |
+| **Run 3** | `deepseek-flash` + 高效收敛规则 + 校准 `eval_07` | **100.0%** | **100.0%** | **100.0%** | 75.0% | 消除 8 步熔断；暴露出 `eval_03` 评分器过死板。 |
+| **Run 4** | `deepseek-flash` + 优化 `eval_03` 评分器 | **100.0%** | **100.0%** | **100.0%** | **100.0%** | 全指标 100%；随后在红队自查（`acda69c`）主动挤掉 `eval_03` 买非后卫与 `eval_05` `or True` 两处放水。 |
 
-> **红队审计补充说明（`acda69c`）**：在 Run 4 之后，红队自查主动挤掉了评分器水分——收紧了 `eval_03`（`ok` 时必须真正买入 `DEF` 后卫）并删除了 `eval_05` 过程层 `or True` 的放水判定。收紧后的规则已通过单测与 `--mode mock` 验证，新一轮实网复验（含 Avg@3 稳定性基准）将在 Phase 2 统一重跑记录。
+### 阶段二：V2.0 扩至 11 题 × 实网 Avg@3 归因调优（`9c18b7d`）
+- **11 题实网 Avg@3 基线**：约束遵守 **100.0%**、一次过护栏 **97.0%**、工具规范 **100.0%**、业务命中 **81.8%**（9 题 3/3 满贯，含 V2.0 新增 3 题全过；仅 `eval_03` 与 `eval_07` 0/3）。
+- **确定性底账归因**：核实 `eval_03` 属 19 人小池无合算后卫（收紧并校准 Rubric 允许克制维持）；`eval_07` 属 Prompt 保守漏算双换（补齐必试算规则后用 `--case` 定向回归 **2/2 100% 一次通过**）。
 
+### 阶段三：V2.1～V2.4 扩至 14 题 / 87 人大池封版（`797cea7` / `f96c64e`）
+- 补齐 `eval_12`（反迎合）、`eval_13`（多周拐点）、`eval_14`（87 人大池多干扰项排雷）与耗时/Token/反迎合监控；
+- **封版实测结论**：全量 **77 项单元测试全过**，**14 道黄金考卷 / 87 人大池在 `--mode mock` 与 DeepSeek `--mode live` 实网下均达成 14/14（100%）通过**。
+- **诚实待办（Phase 2）**：基于已落地的耗时、Token 与反迎合监控口径，下一步执行 **多模型五维横评（`B-26`）**，输出跨模型的准确率 / 反迎合率 / 一次过护栏率 / P95 延迟 / 单次成本实测矩阵（当前未编造未测模型数据）。

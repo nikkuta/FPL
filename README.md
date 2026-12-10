@@ -133,7 +133,7 @@ python3 -m evals.run_evals --mode live
 - **[07 · 离线回放评测基线 PRD](docs/specs/07-offline-evals-prd.md)** & **[14 道考卷明细与 PM 方法论手册](docs/specs/07-eval-datasets-detail.md)**（`evals/`）
 - **[08 · 双轨意图路由与轻问答 PRD](docs/specs/08-intent-router-and-qa-prd.md)**（V1.5）
 - **[09 · 自动赛前情报富集 PRD](docs/specs/09-auto-news-enrichment-prd.md)** & **[通解](docs/specs/09-auto-news-enrichment-explained.md)**（V2.0）
-- **[10 · 反迎合机制与 `chat_explain` 讨论轨 PRD](docs/specs/10-anti-sycophancy-and-chat-explain-prd.md)**（V2.1）
+- **[10 · 反迎合机制与 `chat_explain` 讨论轨 PRD](docs/specs/10-anti-sycophancy-and-chat-explain-prd.md)** & **[反迎合与大池评测人话通解](docs/specs/10-anti-sycophancy-and-evals-explained.md)**（V2.1～V2.4）
 - **[11 · 3～5 GW 多周滚动视野与赛程拐点 PRD](docs/specs/11-multi-gw-horizon-prd.md)**（V2.2）
 - **[12 · 全链路审计存证与 Evals 耗时/Token PRD](docs/specs/12-audit-trail-and-eval-metrics-prd.md)**（B-23）
 - **[13 · 离线评测候选池扩容与大池排雷 PRD](docs/specs/13-eval-pool-expansion-prd.md)**（B-27）

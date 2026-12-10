@@ -1,7 +1,7 @@
 # One Move — 一页产品定义（Phase 1 · v0.3）
 
 > **版本**：v0.3（结合领域与竞品调研对齐版）
-> **状态**：已确认（Phase 0.1 基线）
+> **状态**：已确认（Phase 0.1 立项基线；项目现已演进封版至 **V2.4**，最新全景复盘、指标与实测闭环见 [pm-retrospective.md](pm-retrospective.md)）
 
 ---
 
