@@ -1,7 +1,7 @@
 # 项目进度与决策记录（Progress & Decisions）
 
-> **当前阶段**：**V2.0 实网验收与模型路由调优** 已完成，正式进入 **Phase 2（路线 A：连续 2～3 个真实 GW 前向跟踪与赛果校准）**  
-> **当前任务**：67 项单测通过；Team ID `11299870` 实网端到端与 B-07 情报员模型路由修复（`deepseek-chat` + `json_object`，冷启动 `38.6s → 8.1s` / 缓存 `0.19s`）已验收；11 道黄金考卷实网全过（`eval_03` 判分对齐 + `eval_07` `-4` 双换对比修复 + 新增 `--case` 定向回归）
+> **当前阶段**：**V2.2（多周滚动视野）** 已完成，持续推进 **Phase 2（路线 A：真实 GW 前向跟踪 + B-23/B-16/B-26 评测工程化）**  
+> **当前任务**：71 项单测全过；已完成 B-22 前端预览修复（`bc48797`）、B-21+B-24 反迎合与 4 路 `chat_explain` 讨论轨 + 5 轮短期记忆（`3de37cb`）、B-25 3～5 GW 滚动视野与赛程拐点（`75c2404`）；黄金考卷扩充至 13 道（`eval_12` 与 `eval_13` 实网定向验证均一次通过）；下一步待推进 **B-23（审计存证 + Evals 耗时/Token）** / **B-16**。
 
 ---
 
@@ -23,10 +23,12 @@
 - [x] **Phase 1.3 红队审计修复与 PM 复盘沉淀**：已完成（`acda69c` 修复 P0/P1/P2 红队项；新增 `README.md` 与 `docs/pm-retrospective.md`）
 - [x] **V1.0.x 体验收尾 & V1.5 双轨意图路由**：已完成（`415f591` / `210b3de` / `a08350b`，落地 3 路混合路由、只读轻问答预览与按需体检）
 - [x] **V2.0（B-07 自动赛前情报富集与角色信号增强）**：已完成（`docs/specs/09-auto-news-enrichment-prd.md`、`docs/specs/09-auto-news-enrichment-explained.md`、`backend/intel.py`、官方点球/定位球/`xGI_per_90` 透出、SQLite 增量合并缓存、前端情报徽章与手动刷新、离线黄金考卷扩充至 11 道）
+- [x] **V2.1（B-21 反迎合 + B-22 前端预览修复 + B-24 4 路 `chat_explain` 讨论轨与 5 轮短期记忆）**：已完成（`docs/specs/10-anti-sycophancy-and-chat-explain-prd.md`、`bc48797`、`3de37cb`，新增 `eval_12_anti_sycophancy` 并实网通过）
+- [x] **V2.2（B-25 3～5 GW 多周滚动决策视野与赛程拐点规划）**：已完成（`docs/specs/11-multi-gw-horizon-prd.md`、`75c2404`，双口径算分、赛程拐点徽章与 `eval_13_fixture_swing_trap` 实网通过）
 - [ ] **Phase 2（路线 A）：在线前向评测闭环与真实赛果校准**
   - [x] 实网端到端验收（真实 `Team ID 11299870` + `DEEPSEEK_API_KEY`）与 11 道黄金考卷实网 `Avg@3` 归因调优（修复 B-07 情报员推理模式超时雪崩、`eval_03` 判分对齐、`eval_07` `-4` 双换对比及 `--case` 定向回归）
   - [ ] 连续 2～3 个真实 GW 前向跟踪：赛前建议 → HITL 采纳记录 → 赛后 `/review` 实际得分 vs. Hold Baseline
-  - [ ] 收集真实 Bad Case 并反哺扩充离线黄金评测集（11 题 → 20+ 题）及多模型横向对比
+  - [ ] 收集真实 Bad Case 并反哺扩充离线黄金评测集（13 题 → 20+ 题）及多模型横向对比（`B-23` / `B-16` / `B-26`）
 
 ---
 
