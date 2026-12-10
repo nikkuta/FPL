@@ -8,7 +8,7 @@ import os
 import time
 import uuid
 from collections import defaultdict, deque
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
@@ -24,11 +24,12 @@ from backend.agent import (
     LLMClientError,
     OpenAICompatibleClient,
     TraceStep,
+    _GREETING_RE,
     run_routed_agent,
 )
 from backend.fpl_client import FPLClientError, fetch_team_snapshot
 from backend.intel import IntelRefreshResult, get_or_refresh_gw_intel
-from backend.models import IntelItem, SnapshotBundle
+from backend.models import IntelItem, IntelRunMeta, SnapshotBundle
 from backend.storage import (
     LiveFetcher,
     SQLiteStorage,
@@ -36,6 +37,7 @@ from backend.storage import (
     UserAction,
     apply_calibration,
     auto_review_pending_runs,
+    compute_intel_ttl_seconds,
     compute_post_gw_review,
     fetch_gw_live_scores,
     unpack_live_result,
@@ -123,6 +125,7 @@ class CalibrateRequest(BaseModel):
     calibrated_ft: int | None = Field(default=None, ge=1, le=5)
     selling_price_overrides: dict[int, float] | None = None
     reset: bool = False
+    demo: bool = False
 
 
 class AgentRunRequest(BaseModel):
@@ -158,6 +161,25 @@ def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _parse_env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return max(minimum, val)
+
+
+def _resolve_db_path(raw: str | None = None) -> Path:
+    val = (raw if raw is not None else os.getenv("DB_PATH", "data/onemove.db")).strip() or "data/onemove.db"
+    p = Path(val)
+    if not p.is_absolute():
+        return PROJECT_ROOT / p
+    return p
+
+
 def create_app(
     *,
     storage: SQLiteStorage | None = None,
@@ -171,7 +193,7 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(title="One Move FPL Decision Agent")
 
-    db = storage or SQLiteStorage(os.getenv("DB_PATH", "data/onemove.db"))
+    db = storage or SQLiteStorage(_resolve_db_path())
     fetch_snap = snapshot_fetcher or fetch_team_snapshot
     fetch_live = live_fetcher or fetch_gw_live_scores
     get_llm = llm_client_factory or (lambda: None)
@@ -186,18 +208,19 @@ def create_app(
     daily_cap = (
         max_daily_runs
         if max_daily_runs is not None
-        else int(os.getenv("MAX_DAILY_AGENT_RUNS", "50"))
+        else _parse_env_int("MAX_DAILY_AGENT_RUNS", 50)
     )
     ip_cap = (
         max_runs_per_ip_per_minute
         if max_runs_per_ip_per_minute is not None
-        else int(os.getenv("MAX_RUNS_PER_IP_PER_MINUTE", "5"))
+        else _parse_env_int("MAX_RUNS_PER_IP_PER_MINUTE", 5)
     )
     limiter = TokenCostLimiter(max_daily_runs=daily_cap, max_per_ip_per_minute=ip_cap)
 
     CACHE_TTL_SECONDS = 900.0
     bundle_cache: dict[int, tuple[float, SnapshotBundle]] = {}
     active_team_locks: set[int] = set()
+    active_intel_locks: set[int] = set()
 
     def _get_cached_bundle(team_id: int) -> SnapshotBundle | None:
         entry = bundle_cache.get(team_id)
@@ -262,6 +285,7 @@ def create_app(
     # Expose state for test inspection if needed
     app.state.storage = db
     app.state.active_team_locks = active_team_locks
+    app.state.active_intel_locks = active_intel_locks
     app.state.bundle_cache = bundle_cache
     app.state.limiter = limiter
 
@@ -341,6 +365,18 @@ def create_app(
                 )
                 intel_items = intel_res.items
                 intel_meta = intel_res.meta
+            except asyncio.TimeoutError:
+                failed_meta = IntelRunMeta(
+                    gw=calibrated_snap.gw,
+                    fetched_at=datetime.now(timezone.utc).isoformat(),
+                    ttl_seconds=compute_intel_ttl_seconds(calibrated_bundle.universe.deadline_time),
+                    status="failed",
+                    sources_ok=[],
+                    sources_failed=["外部情报拉取超时（10s）"],
+                )
+                db.save_intel_run(failed_meta)
+                intel_items = db.list_intel_items(calibrated_snap.gw)
+                intel_meta = failed_meta
             except Exception:
                 # External intel failure must never block /api/snapshot
                 intel_items = db.list_intel_items(calibrated_snap.gw)
@@ -370,20 +406,28 @@ def create_app(
             )
             _set_cached_bundle(req.team_id, bundle)
 
-        intel_res = await run_intel(
-            gw=bundle.snapshot.gw,
-            universe=bundle.universe,
-            storage=db,
-            llm_client=_resolve_intel_llm(),
-            force_refresh=True,
-        )
+        gw = bundle.snapshot.gw
+        if gw in active_intel_locks:
+            raise HTTPException(status_code=409, detail="该轮次赛前情报正在刷新中，请稍候。")
+        active_intel_locks.add(gw)
+        try:
+            intel_res = await run_intel(
+                gw=gw,
+                universe=bundle.universe,
+                storage=db,
+                llm_client=_resolve_intel_llm(),
+                force_refresh=True,
+            )
+        finally:
+            active_intel_locks.discard(gw)
+
         squad_intel = _squad_intel_map(bundle, intel_res.items)
         if intel_res.cooldown_hit:
             message = "刚刷新过赛前情报，请 5 分钟后再试。"
         elif intel_res.meta and intel_res.meta.status == "failed":
             message = "外部情报源暂不可用，当前仅依据官方数据。"
         else:
-            message = f"已更新 GW{bundle.snapshot.gw} 赛前情报（队内命中 {len(squad_intel)} 条提醒）。"
+            message = f"已更新 GW{gw} 赛前情报（队内命中 {len(squad_intel)} 条提醒）。"
 
         return {
             "meta": intel_res.meta.model_dump() if intel_res.meta else None,
@@ -399,6 +443,12 @@ def create_app(
             cal = db.save_calibration(req.team_id, reset=True)
             bundle_cache.pop(req.team_id, None)
             return {"calibration": cal.model_dump(), "snapshot": None}
+
+        if cached is None:
+            try:
+                cached = await fetch_snap(req.team_id, demo=req.demo)
+            except FPLClientError:
+                cached = None
 
         ft_gw = cached.snapshot.gw if cached is not None else None
         cal = db.save_calibration(
@@ -444,9 +494,15 @@ def create_app(
                     prev_rec = None
                     prev_detail = None
 
-            # 2. Token cost rate-limit guard (recorded only after lock & snapshot succeed)
-            client_ip = request.client.host if request.client else "unknown"
-            limiter.check_and_record(client_ip)
+            # 2. Token cost rate-limit guard (0-token greetings are exempt)
+            is_zero_token_greeting = (
+                req.intent_hint == "auto"
+                and not req.pasted_news.strip()
+                and bool(_GREETING_RE.match(req.user_constraints.strip()))
+            )
+            if not is_zero_token_greeting:
+                client_ip = request.client.host if request.client else "unknown"
+                limiter.check_and_record(client_ip)
         except FPLClientError as exc:
             active_team_locks.discard(req.team_id)
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

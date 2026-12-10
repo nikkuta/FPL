@@ -474,7 +474,7 @@ async def run_all_evals(
     client_factory: Callable[[EvalCase], LLMClient | None] | None = None,
     case_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run Golden Set cases (all 12 by default, or filtered by case_ids) and return summary metrics."""
+    """Run Golden Set cases (all 13 by default, or filtered by case_ids) and return summary metrics."""
     cases = build_golden_cases()
     if case_ids:
         wanted = set(case_ids)
@@ -526,7 +526,8 @@ def main() -> None:
     args = parser.parse_args()
 
     # Ensure datasets are exported
-    if not DATASETS_DIR.exists() or len(list(DATASETS_DIR.glob("*.json"))) < 11:
+    expected_count = len(build_golden_cases())
+    if not DATASETS_DIR.exists() or len(list(DATASETS_DIR.glob("*.json"))) < expected_count:
         from evals.cases import export_datasets_and_doc
         export_datasets_and_doc()
 
