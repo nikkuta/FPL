@@ -562,6 +562,124 @@ def test_v21_api_chat_explain_with_ledger_and_no_db_write(tmp_path: Path) -> Non
     assert len(db.list_decision_runs(999001)) == 1
 
 
+def test_calibrate_refetches_snapshot_when_cache_expired(tmp_path: Path) -> None:
+    db = SQLiteStorage(tmp_path / "cal_cache_miss.db")
+    bundle = load_demo_snapshot()
+    fetch_calls = 0
+
+    async def fake_fetch(*a, **kw):
+        nonlocal fetch_calls
+        fetch_calls += 1
+        return bundle
+
+    app = create_app(
+        storage=db,
+        snapshot_fetcher=fake_fetch,
+        enable_auto_intel=False,
+    )
+    client = TestClient(app)
+
+    # Simulate 15-minute cache expiry (no entry in bundle_cache)
+    app.state.bundle_cache.clear()
+    resp = client.post(
+        "/api/calibrate",
+        json={"team_id": 999001, "calibrated_ft": 4, "demo": True},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert fetch_calls == 1
+    assert body["calibration"]["calibrated_ft"] == 4
+    assert body["calibration"]["calibrated_ft_gw"] == bundle.snapshot.gw
+    assert body["snapshot"] is not None
+    assert body["snapshot"]["free_transfers"] == 4
+    assert body["snapshot"]["ft_is_calibrated"] is True
+
+
+def test_snapshot_intel_timeout_records_failed_meta_and_db_path_resolution(tmp_path: Path) -> None:
+    import asyncio
+    from backend.main import PROJECT_ROOT, _resolve_db_path
+
+    # Relative DB_PATH resolves against PROJECT_ROOT; absolute path stays intact
+    assert _resolve_db_path("data/onemove.db") == PROJECT_ROOT / "data" / "onemove.db"
+    assert _resolve_db_path(str(tmp_path / "abs.db")) == tmp_path / "abs.db"
+
+    db = SQLiteStorage(tmp_path / "intel_timeout.db")
+    bundle = load_demo_snapshot()
+
+    async def fake_fetch(*a, **kw):
+        return bundle
+
+    async def timeout_intel(**kw):
+        raise asyncio.TimeoutError()
+
+    app = create_app(
+        storage=db,
+        snapshot_fetcher=fake_fetch,
+        intel_refresher=timeout_intel,
+        enable_auto_intel=True,
+    )
+    client = TestClient(app)
+
+    resp = client.post("/api/snapshot", json={"team_id_or_url": "999001", "demo": False})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["intel_meta"] is not None
+    assert body["intel_meta"]["status"] == "failed"
+    assert db.get_intel_run(bundle.snapshot.gw) is not None
+    assert db.get_intel_run(bundle.snapshot.gw).status == "failed"
+
+
+def test_p2_greeting_exempt_from_limiter_intel_lock_and_safe_env_int(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from backend.main import _parse_env_int
+
+    monkeypatch.setenv("MAX_DAILY_AGENT_RUNS", "")
+    assert _parse_env_int("MAX_DAILY_AGENT_RUNS", 50) == 50
+    monkeypatch.setenv("MAX_DAILY_AGENT_RUNS", "not-a-number")
+    assert _parse_env_int("MAX_DAILY_AGENT_RUNS", 50) == 50
+    monkeypatch.setenv("MAX_DAILY_AGENT_RUNS", "0")
+    assert _parse_env_int("MAX_DAILY_AGENT_RUNS", 50, minimum=1) == 1
+
+    db = SQLiteStorage(tmp_path / "p2_checks.db")
+    bundle = load_demo_snapshot()
+
+    async def fake_fetch(*a, **kw):
+        return bundle
+
+    app = create_app(
+        storage=db,
+        snapshot_fetcher=fake_fetch,
+        enable_auto_intel=False,
+        max_daily_runs=1,
+        max_runs_per_ip_per_minute=1,
+    )
+    client = TestClient(app)
+    client.post("/api/snapshot", json={"team_id_or_url": "", "demo": True})
+
+    # 1. Zero-token greeting must NOT consume rate-limit quota (can send twice with cap=1)
+    for _ in range(2):
+        resp = client.post(
+            "/api/agent/run",
+            json={"team_id": 999001, "demo": True, "user_constraints": "你好"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        assert events[-1][1]["mode"] == "oos"
+    assert app.state.limiter._daily_count == 0
+
+    # 2. Per-GW concurrency lock on /api/intel/refresh returns 409
+    app.state.active_intel_locks.add(bundle.snapshot.gw)
+    try:
+        lock_resp = client.post("/api/intel/refresh", json={"team_id": 999001, "demo": True})
+        assert lock_resp.status_code == 409
+    finally:
+        app.state.active_intel_locks.discard(bundle.snapshot.gw)
+
+
+
+
+
 
 
 

@@ -1078,6 +1078,7 @@
       box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
     }
     .toast-item.ok { border-color: rgba(16, 185, 129, 0.55); color: #a7f3d0; }
+    .toast-item.info { border-color: rgba(56, 189, 248, 0.55); color: #bae6fd; }
     .toast-item.warn { border-color: rgba(245, 158, 11, 0.55); color: #fde68a; }
     .toast-item.err { border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }
   </style>
@@ -1176,8 +1177,8 @@
             <select id="calPidSelect" style="max-width:190px;"><option value="">不修改卖出价</option></select>
             <label class="muted">卖出价(£m):</label>
             <input id="calPriceInput" type="number" step="0.1" placeholder="12.6" style="width:80px;" />
-            <button class="primary" onclick="submitCalibration()">保存并体检</button>
-            <button class="ghost" onclick="resetCalibration()">重置</button>
+            <button id="saveCalBtn" class="primary" onclick="submitCalibration()">保存校准</button>
+            <button id="resetCalBtn" class="ghost" onclick="resetCalibration()">重置</button>
           </div>
         </div>
 
@@ -1298,6 +1299,7 @@
       selectedIntelPid: null,
       chatHistory: [],
       isRunning: false,
+      activeAbortController: null,
     };
 
     function escapeHtml(str) {
@@ -1328,7 +1330,13 @@
         if (cleaned !== el.value) el.value = cleaned;
       });
       el.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') onEnter();
+        if (e.key === 'Enter') {
+          if (state.isRunning) {
+            showToast('AI 正在推演中，请等待本轮完成后再切换球队。', 'warn');
+            return;
+          }
+          onEnter();
+        }
       });
     }
     bindIdCleaner(teamInputEl, () => loadTeam());
@@ -1419,11 +1427,22 @@
     function showLoadError(msg, retryTarget) {
       const onLanding = !document.getElementById('landingGate').classList.contains('hidden');
       const box = document.getElementById(onLanding ? 'landingErrorBox' : 'snapshotErrorBox');
-      box.innerHTML = `${escapeHtml(msg)} <button style="margin-left:8px;" onclick="loadTeam('${escapeHtml(retryTarget)}')">重试</button>`;
+      box.textContent = '';
+      box.appendChild(document.createTextNode(String(msg || '')));
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.style.marginLeft = '8px';
+      retryBtn.textContent = '重试';
+      retryBtn.addEventListener('click', () => loadTeam(retryTarget));
+      box.appendChild(retryBtn);
       box.classList.remove('hidden');
     }
 
     async function loadTeam(overrideId) {
+      if (state.isRunning) {
+        showToast('AI 正在推演中，请等待本轮完成后再切换球队。', 'warn');
+        return;
+      }
       const raw = overrideId !== undefined ? String(overrideId) : teamInputEl.value;
       const cleanedId = extractNumericTeamId(raw);
       teamInputEl.value = cleanedId;
@@ -1742,7 +1761,7 @@
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          showToast(data.detail || '刷新赛前情报失败，请稍后重试。', 'error');
+          showToast(data.detail || '刷新赛前情报失败，请稍后重试。', 'err');
           return;
         }
         state.squadIntel = data.squad_intel || {};
@@ -1751,7 +1770,7 @@
         if (state.snapshot) renderSquad(state.snapshot);
         showToast(data.message || '赛前情报已更新。', data.cooldown_hit ? 'info' : 'ok');
       } catch (err) {
-        showToast('网络异常，无法刷新赛前情报。', 'error');
+        showToast('网络异常，无法刷新赛前情报。', 'err');
       } finally {
         if (btn) { btn.disabled = state.isRunning; btn.textContent = '🔄 刷新情报'; }
       }
@@ -1933,43 +1952,68 @@
     }
 
     async function submitCalibration() {
-      if (!state.teamId) return;
-      const ft = parseInt(document.getElementById('calFtInput').value, 10);
-      const pidVal = document.getElementById('calPidSelect')?.value || '';
-      const pid = parseInt(pidVal, 10);
-      const price = parseFloat(document.getElementById('calPriceInput').value);
-      const body = { team_id: state.teamId, calibrated_ft: Number.isNaN(ft) ? null : ft };
-      if (!Number.isNaN(pid) && !Number.isNaN(price)) body.selling_price_overrides = { [pid]: price };
+      if (!state.teamId || state.isRunning) return;
+      const saveBtn = document.getElementById('saveCalBtn');
+      const resetBtn = document.getElementById('resetCalBtn');
+      if (saveBtn) saveBtn.disabled = true;
+      if (resetBtn) resetBtn.disabled = true;
+      try {
+        const ft = parseInt(document.getElementById('calFtInput').value, 10);
+        const pidVal = document.getElementById('calPidSelect')?.value || '';
+        const pid = parseInt(pidVal, 10);
+        const price = parseFloat(document.getElementById('calPriceInput').value);
+        const body = { team_id: state.teamId, calibrated_ft: Number.isNaN(ft) ? null : ft };
+        if (!Number.isNaN(pid) && !Number.isNaN(price)) body.selling_price_overrides = { [pid]: price };
 
-      const resp = await fetch('/api/calibrate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        showToast(data.detail || '校准保存失败，请检查输入范围（FT 需在 1~5 之间）。', 'err');
-        return;
-      }
-      if (data.snapshot) {
-        state.snapshot = data.snapshot;
-        renderSnapshot(data.snapshot);
-        document.getElementById('calDrawer').classList.add('hidden');
-        showToast('校准已保存，可点击「全队体检」或直接提问。', 'ok');
+        const resp = await fetch('/api/calibrate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showToast(data.detail || '校准保存失败，请检查输入范围（FT 需在 1~5 之间）。', 'err');
+          return;
+        }
+        if (data.snapshot) {
+          state.snapshot = data.snapshot;
+          renderSnapshot(data.snapshot);
+          document.getElementById('calDrawer').classList.add('hidden');
+          showToast('校准已保存，可点击「全队体检」或直接提问。', 'ok');
+        } else {
+          document.getElementById('calDrawer').classList.add('hidden');
+          showToast('校准已保存，但未能刷新最新快照，请点击「载入球队」同步显示。', 'warn');
+        }
+      } catch (err) {
+        showToast('网络异常，校准保存失败，请检查本地服务是否运行。', 'err');
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+        if (resetBtn) resetBtn.disabled = false;
       }
     }
 
     async function resetCalibration() {
-      if (!state.teamId) return;
-      const resp = await fetch('/api/calibrate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ team_id: state.teamId, reset: true }),
-      });
-      if (!resp.ok) { showToast('重置校准失败，请稍后重试。', 'err'); return; }
-      document.getElementById('calDrawer').classList.add('hidden');
-      showToast('已恢复官方默认估算值。', 'ok');
-      loadTeam();
+      if (!state.teamId || state.isRunning) return;
+      const saveBtn = document.getElementById('saveCalBtn');
+      const resetBtn = document.getElementById('resetCalBtn');
+      if (saveBtn) saveBtn.disabled = true;
+      if (resetBtn) resetBtn.disabled = true;
+      try {
+        const resp = await fetch('/api/calibrate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ team_id: state.teamId, reset: true }),
+        });
+        if (!resp.ok) { showToast('重置校准失败，请稍后重试。', 'err'); return; }
+        document.getElementById('calDrawer').classList.add('hidden');
+        showToast('已恢复官方默认估算值。', 'ok');
+        loadTeam();
+      } catch (err) {
+        showToast('网络异常，重置校准失败，请检查本地服务是否运行。', 'err');
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+        if (resetBtn) resetBtn.disabled = false;
+      }
     }
 
     function startFreshDiagnosis() {
@@ -2036,10 +2080,14 @@
 
       const userTurnText = (displayPrompt || userPrompt || '开始本周全队体检').trim();
 
+      const abortController = new AbortController();
+      state.activeAbortController = abortController;
+
       try {
         const resp = await fetch('/api/agent/run', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: abortController.signal,
           body: JSON.stringify({
             team_id: state.teamId,
             demo: false,
@@ -2079,9 +2127,16 @@
           scrollChatToBottom();
         }
       } catch (err) {
-        aiMsg.innerHTML = `<div class="alert-box alert-error">推演流连接中断，请检查服务状态后重试。</div>`;
+        if (err && err.name === 'AbortError') {
+          aiMsg.innerHTML = `<div class="alert-box alert-error">本轮推演已取消。</div>`;
+        } else {
+          aiMsg.innerHTML = `<div class="alert-box alert-error">推演流连接中断，请检查服务状态后重试。</div>`;
+        }
         scrollChatToBottom();
       } finally {
+        if (state.activeAbortController === abortController) {
+          state.activeAbortController = null;
+        }
         setRunning(false);
       }
     }
@@ -2440,36 +2495,60 @@
 
     async function refreshHistoryOnly() {
       if (!state.teamId) return;
-      const resp = await fetch(`/api/history/${state.teamId}`);
-      if (resp.ok) {
-        const data = await resp.json();
-        renderHistory(data.history || []);
+      try {
+        const resp = await fetch(`/api/history/${state.teamId}`);
+        if (resp.ok) {
+          const data = await resp.json();
+          renderHistory(data.history || []);
+        }
+      } catch (err) {
+        // Silent fallback on background refresh; user-triggered errors handled at call site
       }
     }
 
     async function confirmDecision(runId, action) {
       if (!runId) return;
-      const resp = await fetch('/api/decision/confirm', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ run_id: runId, user_action: action }),
-      });
-      if (!resp.ok) {
-        const errData = await resp.json().catch(() => ({}));
-        showToast(errData.detail || '保存确认状态失败，请稍后重试。', 'err');
-        return;
-      }
       const bar = document.getElementById(`hitlBar-${runId}`);
-      if (bar) {
-        bar.querySelectorAll('.hitl-btn').forEach(btn => {
-          btn.classList.toggle('is-selected', btn.dataset.action === action);
+      const btns = bar ? Array.from(bar.querySelectorAll('.hitl-btn')) : [];
+      btns.forEach(btn => { btn.disabled = true; });
+      try {
+        const resp = await fetch('/api/decision/confirm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ run_id: runId, user_action: action }),
         });
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          showToast(errData.detail || '保存确认状态失败，请稍后重试。', 'err');
+          return;
+        }
+        // Sync mutually exclusive selection across other decision cards in the same chat stream
+        if (action === 'adopted_move' || action === 'adopted_hold') {
+          document.querySelectorAll('.hitl-bar').forEach(otherBar => {
+            if (otherBar.id === `hitlBar-${runId}`) return;
+            otherBar.querySelectorAll('.hitl-btn').forEach(btn => btn.classList.remove('is-selected'));
+            const otherId = otherBar.id.replace('hitlBar-', '');
+            const otherMsg = document.getElementById(`confirmMsg-${otherId}`);
+            if (otherMsg && otherMsg.textContent.includes('已记录')) {
+              otherMsg.textContent = '已由本轮更新后的确认方案替代';
+            }
+          });
+        }
+        if (bar) {
+          bar.querySelectorAll('.hitl-btn').forEach(btn => {
+            btn.classList.toggle('is-selected', btn.dataset.action === action);
+          });
+        }
+        const msgEl = document.getElementById(`confirmMsg-${runId}`);
+        const suffix = action === 'adopted_move' ? '，请前往 FPL 官网手动执行' : '';
+        if (msgEl) msgEl.textContent = `✅ 已记录「${USER_ACTION_LABELS[action] || action}」${suffix}`;
+        showToast(`已记录「${USER_ACTION_LABELS[action] || action}」`, 'ok');
+        refreshHistoryOnly();
+      } catch (err) {
+        showToast('网络异常，保存确认状态失败，请检查本地服务是否运行。', 'err');
+      } finally {
+        btns.forEach(btn => { btn.disabled = false; });
       }
-      const msgEl = document.getElementById(`confirmMsg-${runId}`);
-      const suffix = action === 'adopted_move' ? '，请前往 FPL 官网手动执行' : '';
-      if (msgEl) msgEl.textContent = `✅ 已记录「${USER_ACTION_LABELS[action] || action}」${suffix}`;
-      showToast(`已记录「${USER_ACTION_LABELS[action] || action}」`, 'ok');
-      refreshHistoryOnly();
     }
 
     function renderHistory(items) {
@@ -2489,7 +2568,7 @@
       ];
       box.innerHTML = items.map(item => {
         const rev = item.review;
-        const isCurrentUnfinished = !rev && currentGw !== null && Number(item.gw) >= currentGw;
+        const isCurrentUnfinished = !rev && currentGw !== null && Number(item.gw) >= currentGw && Number(item.gw) < 38;
         const curTag = rev ? (rev.bad_case_tag || '') : '';
         const optsHtml = tagOptions.map(([val, label]) =>
           `<option value="${val}" ${curTag === val ? 'selected' : ''}>${label}</option>`
@@ -2500,7 +2579,7 @@
             <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
               <input id="pts-${item.run_id}" type="number" placeholder="手动实际分" value="${rev ? rev.actual_points : ''}" style="width:96px;" />
               <select id="tag-${item.run_id}">${optsHtml}</select>
-              <button onclick="manualReview('${item.run_id}')">${rev ? '更新复盘' : '立即复盘'}</button>
+              <button id="revBtn-${item.run_id}" onclick="manualReview('${item.run_id}')">${rev ? '更新复盘' : '立即复盘'}</button>
             </div>`;
         const alts = Array.isArray(item.alternatives) ? item.alternatives : [];
         const altsHtml = alts.length
@@ -2535,26 +2614,34 @@
     }
 
     async function manualReview(runId) {
-      const ptsEl = document.getElementById(`pts-${runId}`);
-      const tagEl = document.getElementById(`tag-${runId}`);
-      const manualPts = ptsEl && ptsEl.value !== '' ? parseInt(ptsEl.value, 10) : null;
-      const badCaseTag = tagEl ? tagEl.value : '';
-      const resp = await fetch('/api/review', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          run_id: runId,
-          manual_actual_points: Number.isNaN(manualPts) ? null : manualPts,
-          bad_case_tag: badCaseTag,
-        }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        showToast(data.detail || '该轮次暂不可复盘，请等待完赛后再试。', 'warn');
-        return;
+      const btn = document.getElementById(`revBtn-${runId}`);
+      if (btn) btn.disabled = true;
+      try {
+        const ptsEl = document.getElementById(`pts-${runId}`);
+        const tagEl = document.getElementById(`tag-${runId}`);
+        const manualPts = ptsEl && ptsEl.value !== '' ? parseInt(ptsEl.value, 10) : null;
+        const badCaseTag = tagEl ? tagEl.value : '';
+        const resp = await fetch('/api/review', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            run_id: runId,
+            manual_actual_points: Number.isNaN(manualPts) ? null : manualPts,
+            bad_case_tag: badCaseTag,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showToast(data.detail || '该轮次暂不可复盘，请等待完赛后再试。', 'warn');
+          return;
+        }
+        showToast('赛后复盘已更新。', 'ok');
+        await refreshHistoryOnly();
+      } catch (err) {
+        showToast('网络异常，赛后复盘失败，请检查本地服务是否运行。', 'err');
+      } finally {
+        if (btn) btn.disabled = false;
       }
-      showToast('赛后复盘已更新。', 'ok');
-      await refreshHistoryOnly();
     }
   </script>
 </body>

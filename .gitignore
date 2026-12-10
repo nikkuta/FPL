@@ -1,8 +1,12 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.venv/
 .env
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
+*.bak
 .DS_Store
 evals/latest_report.json
