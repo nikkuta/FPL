@@ -119,6 +119,7 @@ python3 -m evals.run_evals --mode live
 - **[FPL 领域规则调研](docs/00-fpl-domain-research.md)**：2026/27 规则基线（5 FT、利润对半分、DefCon +2、公开 API 数据边界）
 - **[AI Agent 竞品深度调研](docs/00-competitor-research.md)**：拆解 FPL Pulse、官方 FPL Companion 与 FPL Copilot 的 Agent 架构与短板
 - **[一页产品定义（v0.3）](docs/01-product-one-pager.md)**：定位、核心体验、边界与 Phase 1 成功标准
+- **[总览 PRD（Master PRD Overview）](docs/01a-master-prd-overview.md)**：用户角色与场景、全站 IA 模块地图、V1.0→V2.4 演进路线图与全套文档总导航
 - **[核心用户流程与状态机](docs/02-user-flow-and-state-machine.md)**：渐进式首屏、约束冲突回退与工程异常流转
 - **[系统架构与关键数据对象](docs/03-architecture-and-data-model.md)**：技术选型、上下文工程、5 工具契约与护栏机制
 - **[架构与 Agent 原理详解（零基础版）](docs/03-architecture-explained.md)**：面向 PM 的大白话通解与调用链实例
