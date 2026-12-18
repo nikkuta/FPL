@@ -442,7 +442,10 @@ def test_v2_intel_snapshot_refresh_and_agent_injection(tmp_path: Path) -> None:
     )
     client = TestClient(app)
 
-    # 1. /api/snapshot returns squad_intel (only Saka id=8, NOT out-of-squad Palmer id=16)
+    # 1. /api/snapshot returns immediately (non-blocking) and triggers background refresh;
+    # subsequent /api/snapshot returns cached squad_intel (only Saka id=8, NOT Palmer id=16)
+    snap_resp_cold = client.post("/api/snapshot", json={"team_id_or_url": "999001", "demo": False})
+    assert snap_resp_cold.status_code == 200
     snap_resp = client.post("/api/snapshot", json={"team_id_or_url": "999001", "demo": False})
     assert snap_resp.status_code == 200
     snap_data = snap_resp.json()
@@ -622,9 +625,6 @@ def test_snapshot_intel_timeout_records_failed_meta_and_db_path_resolution(tmp_p
 
     resp = client.post("/api/snapshot", json={"team_id_or_url": "999001", "demo": False})
     assert resp.status_code == 200
-    body = resp.json()
-    assert body["intel_meta"] is not None
-    assert body["intel_meta"]["status"] == "failed"
     assert db.get_intel_run(bundle.snapshot.gw) is not None
     assert db.get_intel_run(bundle.snapshot.gw).status == "failed"
 

@@ -347,3 +347,106 @@ def test_openai_client_omits_empty_tools_and_forwards_response_format() -> None:
     assert captured["model"] == "deepseek-chat"
     assert captured["response_format"] == {"type": "json_object"}
 
+
+def test_intel_extraction_failure_not_cached_as_ok_and_preserves_existing(
+    tmp_path: Path,
+) -> None:
+    from backend.agent import LLMClientError
+    from backend.models import IntelItem
+    from backend.storage import is_intel_run_fresh
+
+    bundle = load_demo_snapshot()
+    db = SQLiteStorage(tmp_path / "intel_extract_fail.db")
+    now = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
+
+    # Seed an existing valid intel item from earlier in the GW
+    seed_item = IntelItem(
+        gw=12,
+        player_id=8,
+        player_name="Saka",
+        team="ARS",
+        signal_type="injury",
+        risk_level="medium",
+        summary_zh="历史有效情报",
+        evidence_snippet="Saka slight knock.",
+        source_name="Sky Sports",
+        article_title="Arsenal news",
+        article_url="https://www.skysports.com/football/news/saka-seed",
+        published_at="2026-12-04T12:00:00+00:00",
+        confidence="high",
+    )
+    db.upsert_intel_items([seed_item])
+
+    def ok_rss_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=SAMPLE_RSS_XML,
+            headers={"content-type": "application/xml"},
+        )
+
+    class FailingLLM:
+        async def complete(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMResponse:
+            raise LLMClientError("timeout")
+
+    sources = [IntelSource("Sky Sports", "https://www.skysports.com/rss/12040")]
+
+    # 1. Extraction fails -> status must be "partial" (NOT "ok"), existing items preserved, and NOT treated as fresh cache
+    res1 = asyncio.run(
+        get_or_refresh_gw_intel(
+            gw=12,
+            universe=bundle.universe,
+            storage=db,
+            llm_client=FailingLLM(),
+            sources=sources,
+            transport=httpx.MockTransport(ok_rss_handler),
+            now=now,
+        )
+    )
+    assert res1.meta is not None
+    assert res1.meta.status == "partial"
+    assert res1.meta.extracted_count == 0
+    assert any("提炼" in s for s in res1.meta.sources_failed)
+    assert len(res1.items) == 1
+    assert res1.items[0].player_id == 8
+    assert is_intel_run_fresh(res1.meta, deadline_time=None, now=now) is False
+
+    # 2. Next request 10 min later -> bypasses 6h cache and retries extraction cleanly
+    good_payload = json.dumps(
+        {
+            "items": [
+                {
+                    "player_name": "Saka",
+                    "team": "Arsenal",
+                    "signal_type": "return",
+                    "risk_level": "low",
+                    "summary_zh": "已恢复合练",
+                    "evidence_snippet": "Bukayo Saka suffered a slight knock in training.",
+                    "source_name": "Sky Sports",
+                    "article_title": "Arsenal team news: Saka a doubt after knock in training",
+                    "article_url": "https://www.skysports.com/football/news/saka-knock",
+                    "published_at": "2026-12-04T14:00:00+00:00",
+                    "confidence": "high",
+                }
+            ]
+        },
+        ensure_ascii=False,
+    )
+    now_10m = datetime(2026, 12, 4, 15, 10, tzinfo=timezone.utc)
+    res2 = asyncio.run(
+        get_or_refresh_gw_intel(
+            gw=12,
+            universe=bundle.universe,
+            storage=db,
+            llm_client=FakeIntelLLM(good_payload),
+            sources=sources,
+            transport=httpx.MockTransport(ok_rss_handler),
+            now=now_10m,
+        )
+    )
+    assert res2.from_cache is False
+    assert res2.meta is not None
+    assert res2.meta.status == "ok"
+    assert res2.meta.extracted_count == 1
+    assert is_intel_run_fresh(res2.meta, deadline_time=None, now=now_10m) is True
+
+

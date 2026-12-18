@@ -116,7 +116,9 @@ def is_intel_run_fresh(
     now: datetime | None = None,
 ) -> bool:
     """Return True if the latest intel fetch is still within the active refresh interval."""
-    if run is None:
+    if run is None or run.status == "failed":
+        return False
+    if run.status == "partial" and any("提炼" in s for s in run.sources_failed):
         return False
     fetched_dt = _parse_iso_utc(run.fetched_at)
     if fetched_dt is None:

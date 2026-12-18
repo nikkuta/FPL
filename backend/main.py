@@ -40,6 +40,7 @@ from backend.storage import (
     compute_intel_ttl_seconds,
     compute_post_gw_review,
     fetch_gw_live_scores,
+    is_intel_run_fresh,
     unpack_live_result,
 )
 
@@ -221,6 +222,7 @@ def create_app(
     bundle_cache: dict[int, tuple[float, SnapshotBundle]] = {}
     active_team_locks: set[int] = set()
     active_intel_locks: set[int] = set()
+    background_tasks: set[asyncio.Task[Any]] = set()
 
     def _get_cached_bundle(team_id: int) -> SnapshotBundle | None:
         entry = bundle_cache.get(team_id)
@@ -289,6 +291,7 @@ def create_app(
     app.state.storage = db
     app.state.active_team_locks = active_team_locks
     app.state.active_intel_locks = active_intel_locks
+    app.state.background_tasks = background_tasks
     app.state.bundle_cache = bundle_cache
     app.state.limiter = limiter
 
@@ -314,7 +317,7 @@ def create_app(
             intel_model = os.getenv("INTEL_MODEL", "deepseek-chat")
             return OpenAICompatibleClient(
                 model=intel_model,
-                timeout_seconds=15.0,
+                timeout_seconds=25.0,
                 max_retries=1,
                 response_format={"type": "json_object"},
             )
@@ -351,39 +354,53 @@ def create_app(
             # Auto-review failure must not block the snapshot首屏
             new_reviews = []
 
-        # Lazy pre-match intel load (0ms when cache fresh; bounded timeout & graceful degradation)
-        intel_items = db.list_intel_items(calibrated_snap.gw)
-        intel_meta = db.get_intel_run(calibrated_snap.gw)
-        if auto_intel_on and not req.demo:
+        async def _run_background_intel(gw: int, universe: Any) -> None:
+            if gw in active_intel_locks:
+                return
+            active_intel_locks.add(gw)
             try:
-                intel_res = await asyncio.wait_for(
+                await asyncio.wait_for(
                     run_intel(
-                        gw=calibrated_snap.gw,
-                        universe=calibrated_bundle.universe,
+                        gw=gw,
+                        universe=universe,
                         storage=db,
                         llm_client=_resolve_intel_llm(),
                         force_refresh=False,
                     ),
-                    timeout=10.0,
+                    timeout=25.0,
                 )
-                intel_items = intel_res.items
-                intel_meta = intel_res.meta
             except asyncio.TimeoutError:
                 failed_meta = IntelRunMeta(
-                    gw=calibrated_snap.gw,
+                    gw=gw,
                     fetched_at=datetime.now(timezone.utc).isoformat(),
-                    ttl_seconds=compute_intel_ttl_seconds(calibrated_bundle.universe.deadline_time),
+                    ttl_seconds=compute_intel_ttl_seconds(universe.deadline_time),
                     status="failed",
                     sources_ok=[],
-                    sources_failed=["外部情报拉取超时（10s）"],
+                    sources_failed=["外部情报拉取超时（25s）"],
                 )
                 db.save_intel_run(failed_meta)
-                intel_items = db.list_intel_items(calibrated_snap.gw)
-                intel_meta = failed_meta
             except Exception:
-                # External intel failure must never block /api/snapshot
-                intel_items = db.list_intel_items(calibrated_snap.gw)
-                intel_meta = db.get_intel_run(calibrated_snap.gw)
+                # External intel failure must never crash background worker
+                pass
+            finally:
+                active_intel_locks.discard(gw)
+
+        # Non-blocking pre-match intel load: return cached intel immediately; refresh in background if stale/not ok
+        intel_items = db.list_intel_items(calibrated_snap.gw)
+        intel_meta = db.get_intel_run(calibrated_snap.gw)
+        if (
+            auto_intel_on
+            and not req.demo
+            and not is_intel_run_fresh(
+                intel_meta, deadline_time=calibrated_bundle.universe.deadline_time
+            )
+            and calibrated_snap.gw not in active_intel_locks
+        ):
+            task = asyncio.create_task(
+                _run_background_intel(calibrated_snap.gw, calibrated_bundle.universe)
+            )
+            background_tasks.add(task)
+            task.add_done_callback(background_tasks.discard)
 
         return {
             "snapshot": calibrated_snap.model_dump(),

@@ -386,13 +386,13 @@ def filter_raw_articles(
     return kept[:max_articles]
 
 
-async def extract_intel_with_llm(
+async def _extract_intel_with_status(
     articles: list[RawArticle],
     llm_client: LLMClient,
-) -> list[dict[str, Any]]:
-    """One-shot LLM structured extraction from pre-filtered articles."""
+) -> tuple[list[dict[str, Any]], bool]:
+    """One-shot LLM structured extraction from pre-filtered articles, returning (items, ok)."""
     if not articles:
-        return []
+        return [], True
 
     payload_lines = [
         json.dumps(
@@ -419,22 +419,31 @@ async def extract_intel_with_llm(
     try:
         resp = await llm_client.complete(messages, tools=[])
     except LLMClientError:
-        return []
+        return [], False
 
     raw_text = (resp.content or "").strip()
     if not raw_text:
-        return []
+        return [], False
 
     cleaned = _CODE_FENCE_RE.sub("", raw_text).strip()
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError:
-        return []
+        return [], False
 
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-        return []
+        return [], False
 
-    return [item for item in data["items"] if isinstance(item, dict)]
+    return [item for item in data["items"] if isinstance(item, dict)], True
+
+
+async def extract_intel_with_llm(
+    articles: list[RawArticle],
+    llm_client: LLMClient,
+) -> list[dict[str, Any]]:
+    """One-shot LLM structured extraction from pre-filtered articles."""
+    items, _ = await _extract_intel_with_status(articles, llm_client)
+    return items
 
 
 def _resolve_team_short(raw_team: str, universe: FPLUniverse) -> str | None:
@@ -634,19 +643,29 @@ async def get_or_refresh_gw_intel(
 
     filtered = filter_raw_articles(raw_articles, universe, now=current)
     valid_items: list[IntelItem] = []
+    extraction_ok = True
 
-    if filtered and llm_client is not None:
-        extracted_raw = await extract_intel_with_llm(filtered, llm_client)
-        valid_items = align_and_validate_intel_items(
-            extracted_raw,
-            gw=gw,
-            universe=universe,
-            filtered_articles=filtered,
-        )
-        if valid_items:
-            storage.upsert_intel_items(valid_items)
+    if filtered:
+        if llm_client is None:
+            extraction_ok = False
+            sources_failed.append("未配置情报提炼模型")
+        else:
+            extracted_raw, extraction_ok = await _extract_intel_with_status(
+                filtered, llm_client
+            )
+            if not extraction_ok:
+                sources_failed.append("赛前情报提炼失败或超时")
+            else:
+                valid_items = align_and_validate_intel_items(
+                    extracted_raw,
+                    gw=gw,
+                    universe=universe,
+                    filtered_articles=filtered,
+                )
+                if valid_items:
+                    storage.upsert_intel_items(valid_items)
 
-    status = "ok" if not sources_failed else "partial"
+    status = "ok" if (not sources_failed and extraction_ok) else "partial"
     meta = IntelRunMeta(
         gw=gw,
         fetched_at=current.isoformat(),
