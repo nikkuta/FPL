@@ -290,4 +290,59 @@ def test_v22_multi_gw_horizon_and_fixture_swing() -> None:
     assert sim["in_players"][0]["fixture_swing_label"] != ""
 
 
+def test_b29_delay_1gw_baseline_and_guards() -> None:
+    from backend.models import FixtureInfo
+
+    bundle = load_demo_snapshot()
+    next_gw = bundle.universe.next_gw
+    # Pick squad MID (id=12, team_id=4) and candidate MID (id=16, team_id=5) with equal base form/ppg
+    out_p = bundle.universe.players[12]
+    in_p = bundle.universe.players[16]
+    out_p.form = 5.0
+    out_p.ppg = 5.0
+    out_p.status = "a"
+    in_p.form = 5.0
+    in_p.ppg = 5.0
+    in_p.status = "a"
+
+    # Craft fixtures: out_p has easy GW12 (diff=2) then hard (diff=5); in_p has hard GW12 (diff=5) then easy (diff=2)
+    bundle.universe.fixtures = [
+        f
+        for f in bundle.universe.fixtures
+        if f.team_h not in (out_p.team_id, in_p.team_id)
+        and f.team_a not in (out_p.team_id, in_p.team_id)
+    ] + [
+        FixtureInfo(event=next_gw, team_h=out_p.team_id, team_a=99, team_h_difficulty=2, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 1, team_h=out_p.team_id, team_a=99, team_h_difficulty=5, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 2, team_h=out_p.team_id, team_a=99, team_h_difficulty=5, team_a_difficulty=3),
+        FixtureInfo(event=next_gw, team_h=in_p.team_id, team_a=99, team_h_difficulty=5, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 1, team_h=in_p.team_id, team_a=99, team_h_difficulty=2, team_a_difficulty=3),
+        FixtureInfo(event=next_gw + 2, team_h=in_p.team_id, team_a=99, team_h_difficulty=2, team_a_difficulty=3),
+    ]
+
+    # 1. Normal case (FT=2 < 5, out_p healthy): delay 1 GW beats transferring now
+    bundle.snapshot.free_transfers = 2
+    tb = FPLToolbox(bundle)
+    sim = tb.simulate_and_validate_move("transfer_1", [12], [16])
+    assert sim["valid"] is True
+    assert sim["delay_1gw_3gw_net_gain"] is not None
+    assert sim["delay_1gw_3gw_net_gain"] > sim["horizon_3gw_net_gain"]
+    assert "延迟 1 轮再换" in sim["advice_note"]
+
+    # 2. Guard case A: FT=5 at cap -> delay_1gw_3gw_net_gain is None
+    bundle.snapshot.free_transfers = 5
+    tb_cap = FPLToolbox(bundle)
+    sim_cap = tb_cap.simulate_and_validate_move("transfer_1", [12], [16])
+    assert sim_cap["valid"] is True
+    assert sim_cap["delay_1gw_3gw_net_gain"] is None
+
+    # 3. Guard case B: out_p excluded (injured/unavailable) -> delay_1gw_3gw_net_gain is None
+    bundle.snapshot.free_transfers = 2
+    tb_inj = FPLToolbox(bundle)
+    sim_inj = tb_inj.simulate_and_validate_move("transfer_1", [12], [16], exclude_player_ids=[12])
+    assert sim_inj["valid"] is True
+    assert sim_inj["delay_1gw_3gw_net_gain"] is None
+
+
+
 

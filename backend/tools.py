@@ -742,17 +742,40 @@ class FPLToolbox:
             in_h5 = sum(self.horizon_pts(pid, horizon=5) for pid in in_list)
             horizon_3gw_net_gain = round((in_h3 - out_h3) - hit_points, 2)
             horizon_5gw_net_gain = round((in_h5 - out_h5) - hit_points, 2)
+            excluded_set = set(exclude_player_ids or [])
+            out_all_available = all(
+                self.universe.players[pid].status in ("a", "d") and pid not in excluded_set
+                for pid in out_list
+            )
+            delay_1gw_3gw_net_gain: float | None = None
+            if ft < 5 and out_all_available:
+                out_gw1 = sum(self.expected_pts(pid) for pid in out_list)
+                in_gw1 = sum(self.expected_pts(pid) for pid in in_list)
+                in_h3_from_gw2 = in_h3 - in_gw1
+                delay_1gw_3gw_net_gain = round((out_gw1 + in_h3_from_gw2) - out_h3, 2)
         else:
             ft_threshold = FT_THRESHOLD_DEFAULT if ft < 5 else 0.0
             horizon_3gw_net_gain = 0.0
             horizon_5gw_net_gain = 0.0
-        advice_note = ""
+            delay_1gw_3gw_net_gain = None
+        notes: list[str] = []
         if transfers_count > 0 and net_pts_gain < ft_threshold and horizon_3gw_net_gain < ft_threshold:
-            advice_note = (
+            notes.append(
                 f"提示：纯净净收益（1轮 {net_pts_gain:+.2f} 分 / 3轮滚动 {horizon_3gw_net_gain:+.2f} 分）"
                 f"低于参考门槛 {ft_threshold:.1f} 分（消耗 {min(transfers_count, ft)} 个 FT），"
                 "除非清理伤员或应对赛程拐点，否则可优先考虑保留 FT 不动。"
             )
+        if (
+            transfers_count > 0
+            and delay_1gw_3gw_net_gain is not None
+            and delay_1gw_3gw_net_gain > horizon_3gw_net_gain
+        ):
+            notes.append(
+                f"节奏提示：延迟 1 轮再换（本周先留原球员、下周再换）的 3 轮滚动净收益为 {delay_1gw_3gw_net_gain:+.2f} 分，"
+                f"高于本周立刻换的 {horizon_3gw_net_gain:+.2f} 分；在无伤停且 FT 未满 5 个上限时可优先考虑本周不动"
+                "（若预算紧绷担心下周涨价买不起，再权衡提前出手）。"
+            )
+        advice_note = " ".join(notes)
 
         return {
             "valid": True,
@@ -787,6 +810,7 @@ class FPLToolbox:
             "net_pts_gain": net_pts_gain,
             "horizon_3gw_net_gain": horizon_3gw_net_gain,
             "horizon_5gw_net_gain": horizon_5gw_net_gain,
+            "delay_1gw_3gw_net_gain": delay_1gw_3gw_net_gain,
             "ft_threshold_pts": ft_threshold,
             "advice_note": advice_note,
             "lineup": best_lineup,
